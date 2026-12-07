@@ -297,3 +297,125 @@ const createChallenge = async (req, res) => {
     });
   }
 };
+
+// PUT /api/challenges/:id (REQ-24 Update Challenge oleh Dosen Pemilik)
+const updateChallenge = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const { id } = req.params;
+    const {
+      id_modul,
+      judul_challenge,
+      daftar_soal,
+      kunci_jawaban,
+      batas_skor_a,
+      batas_skor_b,
+      batas_skor_c,
+    } = req.body;
+
+    await client.query('BEGIN');
+
+    const existingRes = await client.query(
+      'SELECT * FROM challenge WHERE id_challenge = $1 AND id_mhs IS NULL',
+      [id]
+    );
+    if (existingRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({
+        status: 'error',
+        message: 'Challenge tidak ditemukan.',
+      });
+    }
+
+    const oldData = existingRes.rows[0];
+    const dosenId = await getDosenIdByAkun(client, req.user.id_akun);
+
+    if (oldData.id_dosen !== dosenId) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({
+        status: 'error',
+        message: 'Anda hanya dapat mengubah challenge yang Anda buat sendiri.',
+      });
+    }
+
+    const nextModul = id_modul ?? oldData.id_modul;
+    const nextJudul = judul_challenge ? judul_challenge.trim() : oldData.judul_challenge;
+    const nextSoal = daftar_soal ?? oldData.daftar_soal;
+    const nextKunci = kunci_jawaban ?? oldData.kunci_jawaban;
+    const nextA = Number(batas_skor_a ?? oldData.batas_skor_a);
+    const nextB = Number(batas_skor_b ?? oldData.batas_skor_b);
+    const nextC = Number(batas_skor_c ?? oldData.batas_skor_c);
+
+    if (nextJudul.length < 5 || nextJudul.length > 150) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        status: 'error',
+        message: 'Judul challenge harus terdiri atas 5 hingga 150 karakter.',
+      });
+    }
+
+    if (!(nextA <= 100 && nextA > nextB && nextB > nextC && nextC > 0)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        status: 'error',
+        message: 'Ambang batas skor harus memenuhi: 100 >= batas_skor_a > batas_skor_b > batas_skor_c > 0.',
+      });
+    }
+
+    // Perbarui master challenge
+    const updateMasterRes = await client.query(
+      `UPDATE challenge
+       SET id_modul = $1, judul_challenge = $2, daftar_soal = $3::jsonb,
+           kunci_jawaban = $4::jsonb, batas_skor_a = $5, batas_skor_b = $6, batas_skor_c = $7
+       WHERE id_challenge = $8
+       RETURNING *`,
+      [
+        nextModul,
+        nextJudul,
+        JSON.stringify(nextSoal),
+        JSON.stringify(nextKunci),
+        nextA,
+        nextB,
+        nextC,
+        id,
+      ]
+    );
+
+    // Sinkronkan metadata pada baris pengerjaan mahasiswa yang terkait
+    await client.query(
+      `UPDATE challenge
+       SET id_modul = $1, judul_challenge = $2, daftar_soal = $3::jsonb,
+           kunci_jawaban = $4::jsonb, batas_skor_a = $5, batas_skor_b = $6, batas_skor_c = $7
+       WHERE id_modul = $8 AND id_dosen = $9 AND judul_challenge = $10 AND id_mhs IS NOT NULL`,
+      [
+        nextModul,
+        nextJudul,
+        JSON.stringify(nextSoal),
+        JSON.stringify(nextKunci),
+        nextA,
+        nextB,
+        nextC,
+        oldData.id_modul,
+        oldData.id_dosen,
+        oldData.judul_challenge,
+      ]
+    );
+
+    await client.query('COMMIT');
+
+    return res.status(200).json({
+      status: 'success',
+      message: 'Challenge berhasil diperbarui.',
+      data: updateMasterRes.rows[0],
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('updateChallenge error:', err);
+    return res.status(500).json({
+      status: 'error',
+      message: 'Gagal memperbarui challenge.',
+    });
+  } finally {
+    client.release();
+  }
+};
