@@ -114,3 +114,72 @@ const getClassProgressAnalytics = async (req, res) => {
     });
   }
 };
+
+// GET /api/analytics/my-progress (Riwayat Nilai & Progress Pribadi Mahasiswa)
+const getMyProgress = async (req, res) => {
+  try {
+    const mhsRes = await pool.query('SELECT id_mhs, nim, nama_mhs, kelas FROM mahasiswa WHERE id_akun = $1', [
+      req.user.id_akun,
+    ]);
+    const mahasiswa = mhsRes.rows[0];
+
+    if (!mahasiswa) {
+      return res.status(403).json({
+        status: 'error',
+        message: 'Profil mahasiswa tidak valid.',
+      });
+    }
+
+    const historyRes = await pool.query(
+      `SELECT
+         c.id_challenge,
+         c.id_modul,
+         mod.judul_modul,
+         c.judul_challenge,
+         c.skor_mentah,
+         c.skor_akhir,
+         c.jumlah_percobaan,
+         c.predikat,
+         (c.predikat = 'A' AND c.jumlah_percobaan = 1) AS is_first_attempt_a,
+         c.submitted_at
+       FROM challenge c
+       JOIN modul mod ON mod.id_modul = c.id_modul
+       WHERE c.id_mhs = $1
+       ORDER BY c.submitted_at DESC NULLS LAST`,
+      [mahasiswa.id_mhs]
+    );
+
+    const items = historyRes.rows;
+    const totalCompleted = items.length;
+    const avgScore =
+      totalCompleted > 0
+        ? Number(
+            (items.reduce((acc, cur) => acc + Number(cur.skor_akhir || 0), 0) / totalCompleted).toFixed(2)
+          )
+        : 0;
+
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        mahasiswa,
+        summary: {
+          total_challenge_selesai: totalCompleted,
+          rata_rata_skor: avgScore,
+          total_predikat_a_pertama: items.filter((i) => i.is_first_attempt_a).length,
+        },
+        riwayat: items,
+      },
+    });
+  } catch (err) {
+    console.error('getMyProgress error:', err);
+    return res.status(500).json({
+      status: 'error',
+      message: 'Gagal mengambil riwayat nilai mahasiswa.',
+    });
+  }
+};
+
+module.exports = {
+  getClassProgressAnalytics,
+  getMyProgress,
+};
