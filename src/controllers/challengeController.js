@@ -13,42 +13,55 @@ const getMahasiswaIdByAkun = async (client, id_akun) => {
 };
 
 // Helper: Mesin Kalkulasi Attempt-Based Range Grading (REQ-27)
-const calculateAttemptBasedGrade = ({
-  skorMentah,
-  jumlahPercobaan,
-  batasA,
-  batasB,
-  batasC,
-}) => {
+const calculateAttemptBasedGrade = ({ skorMentah, jumlahPercobaan }) => {
   const raw = Number(skorMentah);
-  const aThreshold = Number(batasA);
-  const bThreshold = Number(batasB);
-  const cThreshold = Number(batasC);
 
-  // Penalti 5% per pengulangan setelah percobaan ke-1 (maksimal potongan 30%)
-  const penaltyMultiplier =
-    jumlahPercobaan === 1 ? 1.0 : Math.max(0.7, 1 - (jumlahPercobaan - 1) * 0.05);
+  // Tentukan faktor pengali berdasarkan jumlah percobaan
+  let attemptMultiplier = 0.60; // Percobaan ke-5 dan seterusnya (maksimal C = 60.00)
+  if (jumlahPercobaan === 1) {
+    attemptMultiplier = 1.00; // Maksimal A (100.00)
+  } else if (jumlahPercobaan === 2) {
+    attemptMultiplier = 0.79; // Maksimal AB (79.00)
+  } else if (jumlahPercobaan === 3) {
+    attemptMultiplier = 0.74; // Maksimal B (74.00)
+  } else if (jumlahPercobaan === 4) {
+    attemptMultiplier = 0.65; // Maksimal BC (65.00)
+  }
 
-  const skorAkhir = Number((raw * penaltyMultiplier).toFixed(2));
+  const skorAkhir = Number((raw * attemptMultiplier).toFixed(2));
+
+  // Konversi skor_akhir ke Predikat & Weight berdasarkan tabel Score Convention
   let predikat = 'E';
+  let bobot = 0;
 
-  // Predikat A hanya bisa diraih jika skor memenuhi batas_skor_a pada percobaan pertama
-  if (jumlahPercobaan === 1 && raw >= aThreshold) {
+  if (skorAkhir >= 80) {
     predikat = 'A';
-  } else if (skorAkhir >= bThreshold) {
+    bobot = 4;
+  } else if (skorAkhir >= 75) {
+    predikat = 'AB';
+    bobot = 3.5;
+  } else if (skorAkhir >= 66) {
     predikat = 'B';
-  } else if (skorAkhir >= cThreshold) {
+    bobot = 3;
+  } else if (skorAkhir >= 61) {
+    predikat = 'BC';
+    bobot = 2.5;
+  } else if (skorAkhir >= 50) {
     predikat = 'C';
-  } else if (skorAkhir >= Number((cThreshold * 0.6).toFixed(2))) {
+    bobot = 2;
+  } else if (skorAkhir >= 35) {
     predikat = 'D';
+    bobot = 1;
   } else {
     predikat = 'E';
+    bobot = 0;
   }
 
   return {
     skor_mentah: Number(raw.toFixed(2)),
     skor_akhir: skorAkhir,
     predikat,
+    bobot,
     is_first_attempt_a: predikat === 'A' && jumlahPercobaan === 1,
   };
 };
