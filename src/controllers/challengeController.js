@@ -133,3 +133,71 @@ const getAllChallenges = async (req, res) => {
     });
   }
 };
+
+// GET /api/challenges/:id
+const getChallengeById = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const isMahasiswa = req.user.role === 'MAHASISWA';
+    const mhsId = isMahasiswa ? await getMahasiswaIdByAkun(pool, req.user.id_akun) : null;
+
+    const query = `
+      SELECT
+        c.id_challenge,
+        c.id_modul,
+        m.judul_modul,
+        c.id_dosen,
+        d.nama_dosen,
+        c.judul_challenge,
+        c.daftar_soal,
+        ${isMahasiswa ? '' : 'c.kunci_jawaban,'}
+        c.batas_skor_a,
+        c.batas_skor_b,
+        c.batas_skor_c,
+        c.created_at,
+        c.updated_at
+      FROM challenge c
+      JOIN modul m ON m.id_modul = c.id_modul
+      JOIN dosen d ON d.id_dosen = c.id_dosen
+      WHERE c.id_challenge = $1 AND c.id_mhs IS NULL
+    `;
+
+    const result = await pool.query(query, [id]);
+    if (result.rows.length === 0) {
+      return res.status(404).json({
+        status: 'error',
+        message: 'Challenge tidak ditemukan.',
+      });
+    }
+
+    const challengeData = result.rows[0];
+
+    // Sertakan progres terakhir mahasiswa jika role adalah MAHASISWA
+    if (isMahasiswa && mhsId) {
+      const attemptRes = await pool.query(
+        `SELECT skor_mentah, skor_akhir, jumlah_percobaan, predikat, submitted_at
+         FROM challenge
+         WHERE id_modul = $1 AND id_dosen = $2 AND judul_challenge = $3 AND id_mhs = $4`,
+        [challengeData.id_modul, challengeData.id_dosen, challengeData.judul_challenge, mhsId]
+      );
+      challengeData.riwayat_mahasiswa = attemptRes.rows[0] || {
+        skor_mentah: 0,
+        skor_akhir: 0,
+        jumlah_percobaan: 0,
+        predikat: null,
+        submitted_at: null,
+      };
+    }
+
+    return res.status(200).json({
+      status: 'success',
+      data: challengeData,
+    });
+  } catch (err) {
+    console.error('getChallengeById error:', err);
+    return res.status(500).json({
+      status: 'error',
+      message: 'Gagal mengambil detail challenge.',
+    });
+  }
+};
