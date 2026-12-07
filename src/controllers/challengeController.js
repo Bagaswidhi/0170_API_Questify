@@ -201,3 +201,99 @@ const getChallengeById = async (req, res) => {
     });
   }
 };
+
+// POST /api/challenges (REQ-23 Create Challenge oleh Dosen)
+const createChallenge = async (req, res) => {
+  try {
+    const {
+      id_modul,
+      judul_challenge,
+      daftar_soal,
+      kunci_jawaban,
+      batas_skor_a = 85.0,
+      batas_skor_b = 70.0,
+      batas_skor_c = 55.0,
+    } = req.body;
+
+    if (!id_modul || !judul_challenge || judul_challenge.trim().length < 5) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'ID modul dan judul challenge (minimal 5 karakter) wajib diisi.',
+      });
+    }
+
+    if (!Array.isArray(daftar_soal) || daftar_soal.length === 0) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'daftar_soal harus berupa array soal yang tidak kosong.',
+      });
+    }
+
+    if (!Array.isArray(kunci_jawaban) || kunci_jawaban.length !== daftar_soal.length) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'kunci_jawaban harus berupa array dengan jumlah item yang sama dengan daftar_soal.',
+      });
+    }
+
+    const a = Number(batas_skor_a);
+    const b = Number(batas_skor_b);
+    const c = Number(batas_skor_c);
+
+    if (!(a <= 100 && a > b && b > c && c > 0)) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Ambang batas skor harus memenuhi aturan: 100 >= batas_skor_a > batas_skor_b > batas_skor_c > 0.',
+      });
+    }
+
+    const dosenId = await getDosenIdByAkun(pool, req.user.id_akun);
+    if (!dosenId) {
+      return res.status(403).json({
+        status: 'error',
+        message: 'Profil dosen pembuat challenge tidak valid.',
+      });
+    }
+
+    // Pastikan modul ada di database
+    const modulCheck = await pool.query('SELECT id_modul FROM modul WHERE id_modul = $1', [id_modul]);
+    if (modulCheck.rows.length === 0) {
+      return res.status(404).json({
+        status: 'error',
+        message: 'Modul IBD yang dipilih tidak ditemukan.',
+      });
+    }
+
+    const insertQuery = `
+      INSERT INTO challenge (
+        id_modul, id_dosen, id_mhs, judul_challenge,
+        daftar_soal, kunci_jawaban, batas_skor_a, batas_skor_b, batas_skor_c
+      )
+      VALUES ($1, $2, NULL, $3, $4::jsonb, $5::jsonb, $6, $7, $8)
+      RETURNING *
+    `;
+
+    const result = await pool.query(insertQuery, [
+      id_modul,
+      dosenId,
+      judul_challenge.trim(),
+      JSON.stringify(daftar_soal),
+      JSON.stringify(kunci_jawaban),
+      a,
+      b,
+      c,
+    ]);
+
+    return res.status(201).json({
+      status: 'success',
+      message: 'Challenge berhasil ditambahkan.',
+      data: result.rows[0],
+    });
+  } catch (err) {
+    console.error('createChallenge error:', err);
+    return res.status(500).json({
+      status: 'error',
+      message: 'Gagal membuat challenge.',
+    });
+  }
+};
