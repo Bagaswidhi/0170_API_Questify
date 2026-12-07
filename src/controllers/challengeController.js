@@ -419,3 +419,59 @@ const updateChallenge = async (req, res) => {
     client.release();
   }
 };
+
+// DELETE /api/challenges/:id (REQ-25 Delete Challenge oleh Dosen Pemilik)
+const deleteChallenge = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const { id } = req.params;
+
+    await client.query('BEGIN');
+
+    const existingRes = await client.query(
+      'SELECT * FROM challenge WHERE id_challenge = $1 AND id_mhs IS NULL',
+      [id]
+    );
+    if (existingRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({
+        status: 'error',
+        message: 'Challenge tidak ditemukan.',
+      });
+    }
+
+    const oldData = existingRes.rows[0];
+    const dosenId = await getDosenIdByAkun(client, req.user.id_akun);
+
+    if (oldData.id_dosen !== dosenId) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({
+        status: 'error',
+        message: 'Anda hanya dapat menghapus challenge yang Anda buat sendiri.',
+      });
+    }
+
+    // Hapus master beserta seluruh riwayat pengerjaan mahasiswa untuk challenge ini
+    await client.query(
+      `DELETE FROM challenge
+       WHERE id_modul = $1 AND id_dosen = $2 AND judul_challenge = $3`,
+      [oldData.id_modul, oldData.id_dosen, oldData.judul_challenge]
+    );
+
+    await client.query('COMMIT');
+
+    return res.status(200).json({
+      status: 'success',
+      message: 'Challenge berhasil dihapus.',
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('deleteChallenge error:', err);
+    return res.status(500).json({
+      status: 'error',
+      message: 'Gagal menghapus challenge.',
+    });
+  } finally {
+    client.release();
+  }
+};
