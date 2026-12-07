@@ -475,3 +475,182 @@ const deleteChallenge = async (req, res) => {
     client.release();
   }
 };
+
+// POST /api/challenges/:id/submit (REQ-26 & REQ-27 Attempt-Based Range Grading)
+const submitChallenge = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const { id } = req.params;
+    const { jawaban } = req.body; // Array [{ id_soal: 1, jawaban_user: "A" }, ...]
+
+    if (!Array.isArray(jawaban) || jawaban.length === 0) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Jawaban soal wajib dikirimkan.',
+      });
+    }
+
+    await client.query('BEGIN');
+
+    const mhsId = await getMahasiswaIdByAkun(client, req.user.id_akun);
+    if (!mhsId) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({
+        status: 'error',
+        message: 'Profil mahasiswa tidak valid.',
+      });
+    }
+
+    // 1. Ambil master challenge
+    const masterRes = await client.query(
+      'SELECT * FROM challenge WHERE id_challenge = $1 AND id_mhs IS NULL',
+      [id]
+    );
+    if (masterRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({
+        status: 'error',
+        message: 'Challenge tidak ditemukan.',
+      });
+    }
+
+    const master = masterRes.rows[0];
+    const daftarSoal = master.daftar_soal || [];
+    const kunciJawaban = master.kunci_jawaban || [];
+
+    if (jawaban.length < daftarSoal.length) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        status: 'error',
+        message: 'Jawaban belum lengkap. Pastikan seluruh soal telah dijawab.',
+      });
+    }
+
+    // 2. Hitung skor mentah berdasarkan bobot soal
+    const userAnswerMap = new Map(
+      jawaban.map((item) => [String(item.id_soal), String(item.jawaban_user).trim().toUpperCase()])
+    );
+    const keyMap = new Map(
+      kunciJawaban.map((item) => [String(item.id_soal), String(item.jawaban_benar).trim().toUpperCase()])
+    );
+
+    let totalBobot = 0;
+    let earnedBobot = 0;
+
+    for (const soal of daftarSoal) {
+      const soalId = String(soal.id_soal);
+      const bobot = Number(soal.bobot) > 0 ? Number(soal.bobot) : 1;
+      totalBobot += bobot;
+
+      const userAns = userAnswerMap.get(soalId);
+      const correctAns = keyMap.get(soalId);
+
+      if (userAns && correctAns && userAns === correctAns) {
+        earnedBobot += bobot;
+      }
+    }
+
+    const skorMentah = totalBobot > 0 ? (earnedBobot / totalBobot) * 100 : 0;
+
+    // 3. Cek apakah mahasiswa sudah pernah mengerjakan challenge ini sebelumnya
+    const existingAttemptRes = await client.query(
+      `SELECT id_challenge, jumlah_percobaan
+       FROM challenge
+       WHERE id_modul = $1 AND id_dosen = $2 AND judul_challenge = $3 AND id_mhs = $4
+       FOR UPDATE`,
+      [master.id_modul, master.id_dosen, master.judul_challenge, mhsId]
+    );
+
+    const prevAttempts =
+      existingAttemptRes.rows.length > 0 ? existingAttemptRes.rows[0].jumlah_percobaan : 0;
+    const nextAttempt = prevAttempts + 1;
+
+    // 4. Jalankan Attempt-Based Range Grading
+    const grading = calculateAttemptBasedGrade({
+      skorMentah,
+      jumlahPercobaan: nextAttempt,
+      batasA: master.batas_skor_a,
+      batasB: master.batas_skor_b,
+      batasC: master.batas_skor_c,
+    });
+
+    let savedRecord;
+    if (existingAttemptRes.rows.length > 0) {
+      const updateRes = await client.query(
+        `UPDATE challenge
+         SET skor_mentah = $1,
+             skor_akhir = $2,
+             jumlah_percobaan = $3,
+             predikat = $4,
+             submitted_at = CURRENT_TIMESTAMP
+         WHERE id_challenge = $5
+         RETURNING id_challenge, id_modul, id_mhs, judul_challenge,
+                   skor_mentah, skor_akhir, jumlah_percobaan, predikat, submitted_at`,
+        [
+          grading.skor_mentah,
+          grading.skor_akhir,
+          nextAttempt,
+          grading.predikat,
+          existingAttemptRes.rows[0].id_challenge,
+        ]
+      );
+      savedRecord = updateRes.rows[0];
+    } else {
+      const insertRes = await client.query(
+        `INSERT INTO challenge (
+           id_modul, id_dosen, id_mhs, judul_challenge,
+           daftar_soal, kunci_jawaban, batas_skor_a, batas_skor_b, batas_skor_c,
+           skor_mentah, skor_akhir, jumlah_percobaan, predikat, submitted_at
+         )
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, CURRENT_TIMESTAMP)
+         RETURNING id_challenge, id_modul, id_mhs, judul_challenge,
+                   skor_mentah, skor_akhir, jumlah_percobaan, predikat, submitted_at`,
+        [
+          master.id_modul,
+          master.id_dosen,
+          mhsId,
+          master.judul_challenge,
+          JSON.stringify(master.daftar_soal),
+          JSON.stringify(master.kunci_jawaban),
+          master.batas_skor_a,
+          master.batas_skor_b,
+          master.batas_skor_c,
+          grading.skor_mentah,
+          grading.skor_akhir,
+          nextAttempt,
+          grading.predikat,
+        ]
+      );
+      savedRecord = insertRes.rows[0];
+    }
+
+    await client.query('COMMIT');
+
+    return res.status(200).json({
+      status: 'success',
+      message: 'Challenge selesai dinilai.',
+      data: {
+        ...savedRecord,
+        is_first_attempt_a: grading.is_first_attempt_a,
+      },
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('submitChallenge error:', err);
+    return res.status(500).json({
+      status: 'error',
+      message: 'Gagal memproses pengiriman jawaban challenge.',
+    });
+  } finally {
+    client.release();
+  }
+};
+
+module.exports = {
+  getAllChallenges,
+  getChallengeById,
+  createChallenge,
+  updateChallenge,
+  deleteChallenge,
+  submitChallenge,
+};
