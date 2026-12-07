@@ -52,3 +52,84 @@ const calculateAttemptBasedGrade = ({
     is_first_attempt_a: predikat === 'A' && jumlahPercobaan === 1,
   };
 };
+
+// GET /api/challenges?id_modul=...&search=... (REQ-21 Read & REQ-22 Search)
+const getAllChallenges = async (req, res) => {
+  try {
+    const { id_modul = '', search = '' } = req.query;
+    const isMahasiswa = req.user.role === 'MAHASISWA';
+    const mhsId = isMahasiswa ? await getMahasiswaIdByAkun(pool, req.user.id_akun) : null;
+
+    const conditions = ['c.id_mhs IS NULL']; // Hanya ambil master challenge
+    const values = [];
+
+    if (id_modul && !Number.isNaN(Number(id_modul))) {
+      values.push(Number(id_modul));
+      conditions.push(`c.id_modul = $${values.length}`);
+    }
+
+    if (search.trim() !== '') {
+      values.push(`%${search.trim()}%`);
+      conditions.push(`c.judul_challenge ILIKE $${values.length}`);
+    }
+
+    let mhsJoin = '';
+    let mhsSelect = '';
+    if (isMahasiswa && mhsId) {
+      values.push(mhsId);
+      const mhsIdx = values.length;
+      mhsJoin = `
+        LEFT JOIN challenge attempt
+          ON attempt.id_modul = c.id_modul
+          AND attempt.id_dosen = c.id_dosen
+          AND attempt.judul_challenge = c.judul_challenge
+          AND attempt.id_mhs = $${mhsIdx}
+      `;
+      mhsSelect = `,
+        COALESCE(attempt.skor_mentah, 0.00) AS skor_mentah_mhs,
+        COALESCE(attempt.skor_akhir, 0.00) AS skor_akhir_mhs,
+        COALESCE(attempt.jumlah_percobaan, 0) AS jumlah_percobaan_mhs,
+        attempt.predikat AS predikat_mhs,
+        attempt.submitted_at AS submitted_at_mhs
+      `;
+    }
+
+    const query = `
+      SELECT
+        c.id_challenge,
+        c.id_modul,
+        m.judul_modul,
+        c.id_dosen,
+        d.nama_dosen,
+        c.judul_challenge,
+        c.daftar_soal,
+        ${isMahasiswa ? '' : 'c.kunci_jawaban,'}
+        c.batas_skor_a,
+        c.batas_skor_b,
+        c.batas_skor_c,
+        c.created_at,
+        c.updated_at
+        ${mhsSelect}
+      FROM challenge c
+      JOIN modul m ON m.id_modul = c.id_modul
+      JOIN dosen d ON d.id_dosen = c.id_dosen
+      ${mhsJoin}
+      WHERE ${conditions.join(' AND ')}
+      ORDER BY c.id_challenge ASC
+    `;
+
+    const result = await pool.query(query, values);
+
+    return res.status(200).json({
+      status: 'success',
+      total: result.rows.length,
+      data: result.rows,
+    });
+  } catch (err) {
+    console.error('getAllChallenges error:', err);
+    return res.status(500).json({
+      status: 'error',
+      message: 'Gagal mengambil daftar challenge.',
+    });
+  }
+};
