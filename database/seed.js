@@ -1,5 +1,5 @@
 const bcrypt = require('bcryptjs');
-const pool = require('../src/config/db');
+const { sequelize, Akun, Tu, Dosen, Mahasiswa } = require('../src/models');
 
 const ADMIN_NIP_DEFAULT = '198501012010011001';
 

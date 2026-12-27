@@ -5,6 +5,7 @@ const morgan = require('morgan');
 const path = require('path');
 require('dotenv').config();
 
+const connectDatabase = require('./config/db');
 const authRoutes = require('./routes/authRoutes');
 const userRoutes = require('./routes/userRoutes');
 const modulRoutes = require('./routes/modulRoutes');
@@ -20,7 +21,7 @@ app.use(morgan('dev'));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// Static folder untuk berkas modul PDF
+// Static folder untuk berkas modul PDF (lokal)
 app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
 
 // Health Check Endpoint
@@ -46,7 +47,38 @@ app.use((req, res) => {
   });
 });
 
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-  console.log(`Server Questify berjalan pada http://localhost:${PORT}`);
+// Global Error Handler
+app.use((err, req, res, next) => {
+  if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'Format JSON pada request body tidak valid.',
+    });
+  }
+
+  console.error('Unhandled error:', err);
+  const status = err.status || err.statusCode || 500;
+  return res.status(status).json({
+    status: 'error',
+    message: status < 500 ? err.message : 'Terjadi kesalahan internal pada server.',
+  });
 });
+
+const PORT = process.env.PORT || 3000;
+
+async function startServer() {
+  try {
+    await connectDatabase();
+    app.listen(PORT, () => {
+      console.log(`Server Questify berjalan pada http://localhost:${PORT}`);
+    });
+  } catch (err) {
+    process.exit(1);
+  }
+}
+
+if (require.main === module) {
+  startServer();
+}
+
+module.exports = app;
