@@ -1,5 +1,5 @@
 module.exports = (sequelize, DataTypes) => {
-  return sequelize.define(
+  const RefreshToken = sequelize.define(
     'RefreshToken',
     {
       id_token: {
@@ -30,8 +30,18 @@ module.exports = (sequelize, DataTypes) => {
       freezeTableName: true,
       timestamps: true,
       createdAt: 'created_at',
-      updatedAt: false, // tabel ini tidak punya kolom updated_at
+      updatedAt: false,
       underscored: true,
     }
   );
+
+  RefreshToken.associate = (models) => {
+    RefreshToken.belongsTo(models.Akun, {
+      foreignKey: 'id_akun',
+      targetKey: 'id_akun',
+      as: 'akun',
+    });
+  };
+
+  return RefreshToken;
 };

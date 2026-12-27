@@ -1,5 +1,5 @@
 module.exports = (sequelize, DataTypes) => {
-  return sequelize.define(
+  const Modul = sequelize.define(
     'Modul',
     {
       id_modul: {
@@ -50,4 +50,19 @@ module.exports = (sequelize, DataTypes) => {
       underscored: true,
     }
   );
+
+  Modul.associate = (models) => {
+    Modul.belongsTo(models.Dosen, {
+      foreignKey: 'nidn',
+      targetKey: 'nidn',
+      as: 'dosen',
+    });
+    Modul.hasMany(models.Challenge, {
+      foreignKey: 'id_modul',
+      sourceKey: 'id_modul',
+      as: 'daftarChallenge',
+    });
+  };
+
+  return Modul;
 };

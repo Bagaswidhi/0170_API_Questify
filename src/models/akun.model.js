@@ -1,5 +1,5 @@
 module.exports = (sequelize, DataTypes) => {
-  return sequelize.define(
+  const Akun = sequelize.define(
     'Akun',
     {
       id_akun: {
@@ -47,4 +47,34 @@ module.exports = (sequelize, DataTypes) => {
       },
     }
   );
+
+  Akun.associate = (models) => {
+    Akun.belongsTo(models.Tu, {
+      foreignKey: 'nip_tu',
+      targetKey: 'nip',
+      as: 'adminPembuat',
+    });
+    Akun.hasOne(models.Tu, {
+      foreignKey: 'id_akun',
+      sourceKey: 'id_akun',
+      as: 'profilTu',
+    });
+    Akun.hasOne(models.Dosen, {
+      foreignKey: 'id_akun',
+      sourceKey: 'id_akun',
+      as: 'profilDosen',
+    });
+    Akun.hasOne(models.Mahasiswa, {
+      foreignKey: 'id_akun',
+      sourceKey: 'id_akun',
+      as: 'profilMahasiswa',
+    });
+    Akun.hasMany(models.RefreshToken, {
+      foreignKey: 'id_akun',
+      sourceKey: 'id_akun',
+      as: 'refreshTokens',
+    });
+  };
+
+  return Akun;
 };

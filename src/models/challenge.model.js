@@ -1,5 +1,5 @@
 module.exports = (sequelize, DataTypes) => {
-  return sequelize.define(
+  const Challenge = sequelize.define(
     'Challenge',
     {
       id_challenge: {
@@ -32,4 +32,35 @@ module.exports = (sequelize, DataTypes) => {
       underscored: true,
     }
   );
+
+  Challenge.associate = (models) => {
+    Challenge.belongsTo(models.Modul, {
+      foreignKey: 'id_modul',
+      targetKey: 'id_modul',
+      as: 'modul',
+    });
+    Challenge.belongsTo(models.Dosen, {
+      foreignKey: 'nidn',
+      targetKey: 'nidn',
+      as: 'dosen',
+    });
+    Challenge.hasMany(models.SoalChallenge, {
+      foreignKey: 'id_challenge',
+      sourceKey: 'id_challenge',
+      as: 'daftarSoal',
+    });
+    Challenge.hasMany(models.HasilChallenge, {
+      foreignKey: 'id_challenge',
+      sourceKey: 'id_challenge',
+      as: 'hasilChallenge',
+    });
+    Challenge.belongsToMany(models.Mahasiswa, {
+      through: models.HasilChallenge,
+      foreignKey: 'id_challenge',
+      otherKey: 'nim',
+      as: 'peserta',
+    });
+  };
+
+  return Challenge;
 };

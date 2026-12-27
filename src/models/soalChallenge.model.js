@@ -1,5 +1,5 @@
 module.exports = (sequelize, DataTypes) => {
-  return sequelize.define(
+  const SoalChallenge = sequelize.define(
     'SoalChallenge',
     {
       id_soal: {
@@ -67,4 +67,14 @@ module.exports = (sequelize, DataTypes) => {
       },
     }
   );
+
+  SoalChallenge.associate = (models) => {
+    SoalChallenge.belongsTo(models.Challenge, {
+      foreignKey: 'id_challenge',
+      targetKey: 'id_challenge',
+      as: 'challenge',
+    });
+  };
+
+  return SoalChallenge;
 };

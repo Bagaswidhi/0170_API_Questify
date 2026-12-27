@@ -1,5 +1,5 @@
 module.exports = (sequelize, DataTypes) => {
-  return sequelize.define(
+  const Tu = sequelize.define(
     'Tu',
     {
       nip: {
@@ -31,4 +31,19 @@ module.exports = (sequelize, DataTypes) => {
       underscored: true,
     }
   );
+
+  Tu.associate = (models) => {
+    Tu.belongsTo(models.Akun, {
+      foreignKey: 'id_akun',
+      targetKey: 'id_akun',
+      as: 'akun',
+    });
+    Tu.hasMany(models.Akun, {
+      foreignKey: 'nip_tu',
+      sourceKey: 'nip',
+      as: 'akunDikelola',
+    });
+  };
+
+  return Tu;
 };

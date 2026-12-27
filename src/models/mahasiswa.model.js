@@ -1,5 +1,5 @@
 module.exports = (sequelize, DataTypes) => {
-  return sequelize.define(
+  const Mahasiswa = sequelize.define(
     'Mahasiswa',
     {
       nim: {
@@ -38,4 +38,25 @@ module.exports = (sequelize, DataTypes) => {
       underscored: true,
     }
   );
+
+  Mahasiswa.associate = (models) => {
+    Mahasiswa.belongsTo(models.Akun, {
+      foreignKey: 'id_akun',
+      targetKey: 'id_akun',
+      as: 'akun',
+    });
+    Mahasiswa.hasMany(models.HasilChallenge, {
+      foreignKey: 'nim',
+      sourceKey: 'nim',
+      as: 'hasilChallenge',
+    });
+    Mahasiswa.belongsToMany(models.Challenge, {
+      through: models.HasilChallenge,
+      foreignKey: 'nim',
+      otherKey: 'id_challenge',
+      as: 'challengeDikerjakan',
+    });
+  };
+
+  return Mahasiswa;
 };

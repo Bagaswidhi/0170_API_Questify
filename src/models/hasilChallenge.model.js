@@ -1,5 +1,5 @@
 module.exports = (sequelize, DataTypes) => {
-  return sequelize.define(
+  const HasilChallenge = sequelize.define(
     'HasilChallenge',
     {
       id_hasil: {
@@ -27,7 +27,7 @@ module.exports = (sequelize, DataTypes) => {
       skor_akhir: {
         type: DataTypes.DECIMAL(5, 2),
         allowNull: false,
-        defaultValue: 0.0, // otomatis ditimpa trigger BEFORE INSERT/UPDATE di PostgreSQL
+        defaultValue: 0.0,
       },
       jumlah_percobaan: {
         type: DataTypes.SMALLINT,
@@ -40,7 +40,7 @@ module.exports = (sequelize, DataTypes) => {
       predikat: {
         type: DataTypes.STRING(2),
         allowNull: false,
-        defaultValue: 'E', // placeholder agar lolos validasi Sequelize sebelum trigger DB menghitung ulang
+        defaultValue: 'E',
       },
       submitted_at: {
         type: DataTypes.DATE,
@@ -57,4 +57,19 @@ module.exports = (sequelize, DataTypes) => {
       underscored: true,
     }
   );
+
+  HasilChallenge.associate = (models) => {
+    HasilChallenge.belongsTo(models.Challenge, {
+      foreignKey: 'id_challenge',
+      targetKey: 'id_challenge',
+      as: 'challenge',
+    });
+    HasilChallenge.belongsTo(models.Mahasiswa, {
+      foreignKey: 'nim',
+      targetKey: 'nim',
+      as: 'mahasiswa',
+    });
+  };
+
+  return HasilChallenge;
 };
