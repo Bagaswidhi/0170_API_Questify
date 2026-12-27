@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
-const pool = require('../config/db');
+const { Op } = require('sequelize');
+const { sequelize, Modul, Dosen, Challenge } = require('../models');
 const { mapPgError } = require('../utils/pgErrorHelper');
 
 const PG_INT_MAX = 2147483647;
@@ -13,13 +14,58 @@ const parsePositiveInt = (raw) => {
 };
 
 const getDosenNidn = async (idAkunDosen) => {
-  const res = await pool.query(
-    `SELECT nomor_induk
-     FROM v_profil_pengguna
-     WHERE id_akun = $1 AND role = 'DOSEN'`,
-    [idAkunDosen]
-  );
-  return res.rows[0]?.nomor_induk || null;
+  const dosen = await Dosen.findOne({
+    where: { id_akun: idAkunDosen },
+    attributes: ['nidn'],
+  });
+  return dosen?.nidn || null;
+};
+
+const buildModulDetailOptions = (extra = {}) => ({
+  attributes: {
+    include: [
+      [
+        sequelize.cast(
+          sequelize.fn('COUNT', sequelize.col('daftarChallenge.id_challenge')),
+          'INTEGER'
+        ),
+        'jumlah_challenge',
+      ],
+    ],
+  },
+  include: [
+    {
+      model: Dosen,
+      as: 'dosen',
+      attributes: ['nama_dosen'],
+      required: true,
+    },
+    {
+      model: Challenge,
+      as: 'daftarChallenge',
+      attributes: [],
+      required: false,
+    },
+  ],
+  group: ['Modul.id_modul', 'dosen.nidn'],
+  subQuery: false,
+  ...extra,
+});
+
+const formatModul = (modul) => {
+  if (!modul) return null;
+  return {
+    id_modul: modul.id_modul,
+    nidn: modul.nidn,
+    nama_dosen: modul.dosen?.nama_dosen || null,
+    judul_modul: modul.judul_modul,
+    deskripsi: modul.deskripsi,
+    nama_file: modul.nama_file,
+    file_path: modul.file_path,
+    jumlah_challenge: Number(modul.get('jumlah_challenge') || 0),
+    created_at: modul.created_at,
+    updated_at: modul.updated_at,
+  };
 };
 
 const sanitizePdfDisplayName = (originalName) => {
@@ -74,35 +120,32 @@ const getAllModuls = async (req, res) => {
     const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
     const nidn = typeof req.query.nidn === 'string' ? req.query.nidn.trim() : '';
 
-    const conditions = [];
-    const params = [];
+    const where = {};
 
     if (nidn) {
-      params.push(nidn);
-      conditions.push(`nidn = $${params.length}`);
+      where.nidn = nidn;
     }
 
     if (search) {
-      params.push(`%${search}%`);
-      const idx = params.length;
-      conditions.push(
-        `(judul_modul ILIKE $${idx} OR deskripsi ILIKE $${idx} OR nama_dosen ILIKE $${idx} OR nama_file ILIKE $${idx})`
-      );
+      const pattern = `%${search}%`;
+      where[Op.or] = [
+        { judul_modul: { [Op.iLike]: pattern } },
+        { deskripsi: { [Op.iLike]: pattern } },
+        { nama_file: { [Op.iLike]: pattern } },
+        { '$dosen.nama_dosen$': { [Op.iLike]: pattern } },
+      ];
     }
 
-    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const result = await pool.query(
-      `SELECT id_modul, nidn, nama_dosen, judul_modul, deskripsi, nama_file, file_path,
-              jumlah_challenge, created_at, updated_at
-       FROM v_daftar_modul
-       ${whereClause}
-       ORDER BY id_modul DESC`,
-      params
+    const moduls = await Modul.findAll(
+      buildModulDetailOptions({
+        where,
+        order: [['id_modul', 'DESC']],
+      })
     );
 
     return res.status(200).json({
       status: 'success',
-      data: result.rows,
+      data: moduls.map(formatModul),
     });
   } catch (err) {
     console.error('getAllModuls error:', err);
@@ -125,15 +168,9 @@ const getModulById = async (req, res) => {
   }
 
   try {
-    const result = await pool.query(
-      `SELECT id_modul, nidn, nama_dosen, judul_modul, deskripsi, nama_file, file_path,
-              jumlah_challenge, created_at, updated_at
-       FROM v_daftar_modul
-       WHERE id_modul = $1`,
-      [modulId]
-    );
+    const modul = await Modul.findByPk(modulId, buildModulDetailOptions());
 
-    if (result.rows.length === 0) {
+    if (!modul) {
       return res.status(404).json({
         status: 'error',
         message: 'Modul tidak ditemukan.',
@@ -142,7 +179,7 @@ const getModulById = async (req, res) => {
 
     return res.status(200).json({
       status: 'success',
-      data: result.rows[0],
+      data: formatModul(modul),
     });
   } catch (err) {
     console.error('getModulById error:', err);
@@ -165,21 +202,17 @@ const downloadModul = async (req, res) => {
   }
 
   try {
-    const result = await pool.query(
-      `SELECT id_modul, nama_file, file_path
-       FROM v_daftar_modul
-       WHERE id_modul = $1`,
-      [modulId]
-    );
+    const modul = await Modul.findByPk(modulId, {
+      attributes: ['id_modul', 'nama_file', 'file_path'],
+    });
 
-    if (result.rows.length === 0) {
+    if (!modul) {
       return res.status(404).json({
         status: 'error',
         message: 'Modul tidak ditemukan.',
       });
     }
 
-    const modul = result.rows[0];
     const absPath = resolveSafeUploadPath(modul.file_path);
 
     if (!absPath || !fs.existsSync(absPath)) {
@@ -248,7 +281,7 @@ const createModul = async (req, res) => {
       });
     }
 
-    // Ambil NIDN terbaru dari VIEW (aman jika NIDN dosen pernah diedit Admin)
+    // Ambil NIDN terbaru dari tabel dosen (aman jika NIDN pernah diedit Admin)
     const dosenNidn = await getDosenNidn(req.user.id_akun);
     if (!dosenNidn) {
       safeUnlink(uploadedFile.path);
@@ -261,24 +294,23 @@ const createModul = async (req, res) => {
     const namaFileClean = sanitizePdfDisplayName(uploadedFile.originalname);
     const relativeFilePath = buildRelativeFilePath(uploadedFile.filename);
 
-    const spResult = await pool.query(
-      'CALL sp_tambah_modul($1, $2, $3, $4, $5, NULL)',
-      [dosenNidn, judulClean, deskripsiClean, namaFileClean, relativeFilePath]
-    );
+    const modulBaru = await Modul.create({
+      nidn: dosenNidn,
+      judul_modul: judulClean,
+      deskripsi: deskripsiClean,
+      nama_file: namaFileClean,
+      file_path: relativeFilePath,
+    });
 
-    const newModulId = spResult.rows[0]?.p_id_modul;
-    const createdRes = await pool.query(
-      `SELECT id_modul, nidn, nama_dosen, judul_modul, deskripsi, nama_file, file_path,
-              jumlah_challenge, created_at, updated_at
-       FROM v_daftar_modul
-       WHERE id_modul = $1`,
-      [newModulId]
+    const createdModul = await Modul.findByPk(
+      modulBaru.id_modul,
+      buildModulDetailOptions()
     );
 
     return res.status(201).json({
       status: 'success',
       message: 'Modul berhasil ditambahkan.',
-      data: createdRes.rows[0] || { id_modul: newModulId },
+      data: formatModul(createdModul) || { id_modul: modulBaru.id_modul },
     });
   } catch (err) {
     safeUnlink(uploadedFile?.path);
@@ -305,22 +337,17 @@ const updateModul = async (req, res) => {
   }
 
   try {
-    const existingRes = await pool.query(
-      `SELECT id_modul, nidn, file_path
-       FROM v_daftar_modul
-       WHERE id_modul = $1`,
-      [modulId]
-    );
+    const existing = await Modul.findByPk(modulId, {
+      attributes: ['id_modul', 'nidn', 'file_path'],
+    });
 
-    if (existingRes.rows.length === 0) {
+    if (!existing) {
       safeUnlink(uploadedFile?.path);
       return res.status(404).json({
         status: 'error',
         message: 'Modul tidak ditemukan.',
       });
     }
-
-    const existing = existingRes.rows[0];
 
     if (req.user.role === 'DOSEN') {
       const dosenNidn = await getDosenNidn(req.user.id_akun);
@@ -334,8 +361,8 @@ const updateModul = async (req, res) => {
     }
 
     const body = req.body || {};
+    const updatePayload = {};
 
-    let judulClean = null;
     if (body.judul_modul !== undefined && body.judul_modul !== null) {
       if (typeof body.judul_modul !== 'string' || body.judul_modul.trim() === '') {
         safeUnlink(uploadedFile?.path);
@@ -352,10 +379,9 @@ const updateModul = async (req, res) => {
           message: 'Judul modul maksimal 100 karakter.',
         });
       }
-      judulClean = trimmed;
+      updatePayload.judul_modul = trimmed;
     }
 
-    let deskripsiClean = null;
     if (body.deskripsi !== undefined && body.deskripsi !== null) {
       if (typeof body.deskripsi !== 'string' || body.deskripsi.trim() === '') {
         safeUnlink(uploadedFile?.path);
@@ -364,12 +390,10 @@ const updateModul = async (req, res) => {
           message: 'Deskripsi modul tidak boleh kosong.',
         });
       }
-      deskripsiClean = body.deskripsi.trim();
+      updatePayload.deskripsi = body.deskripsi.trim();
     }
 
-    let namaFileBaru = null;
     let relativeFilePathBaru = null;
-
     if (uploadedFile) {
       if (!isValidPdfFile(uploadedFile.path)) {
         safeUnlink(uploadedFile.path);
@@ -378,35 +402,30 @@ const updateModul = async (req, res) => {
           message: 'Isi file bukan dokumen PDF yang valid.',
         });
       }
-      namaFileBaru = sanitizePdfDisplayName(uploadedFile.originalname);
+      updatePayload.nama_file = sanitizePdfDisplayName(uploadedFile.originalname);
       relativeFilePathBaru = buildRelativeFilePath(uploadedFile.filename);
+      updatePayload.file_path = relativeFilePathBaru;
     }
 
-    await pool.query('CALL sp_ubah_modul($1, $2, $3, $4, $5)', [
-      modulId,
-      judulClean,
-      deskripsiClean,
-      namaFileBaru,
-      relativeFilePathBaru,
-    ]);
+    const oldFilePath = existing.file_path;
 
-    // Hapus file fisik lama hanya setelah SP sukses memperbarui database
-    if (relativeFilePathBaru && relativeFilePathBaru !== existing.file_path) {
-      safeUnlink(resolveSafeUploadPath(existing.file_path));
+    if (Object.keys(updatePayload).length > 0) {
+      await Modul.update(updatePayload, {
+        where: { id_modul: modulId },
+      });
     }
 
-    const updatedRes = await pool.query(
-      `SELECT id_modul, nidn, nama_dosen, judul_modul, deskripsi, nama_file, file_path,
-              jumlah_challenge, created_at, updated_at
-       FROM v_daftar_modul
-       WHERE id_modul = $1`,
-      [modulId]
-    );
+    // Hapus file fisik lama hanya setelah update database sukses
+    if (relativeFilePathBaru && relativeFilePathBaru !== oldFilePath) {
+      safeUnlink(resolveSafeUploadPath(oldFilePath));
+    }
+
+    const updatedModul = await Modul.findByPk(modulId, buildModulDetailOptions());
 
     return res.status(200).json({
       status: 'success',
       message: 'Modul berhasil diperbarui.',
-      data: updatedRes.rows[0],
+      data: formatModul(updatedModul),
     });
   } catch (err) {
     safeUnlink(uploadedFile?.path);
@@ -430,21 +449,16 @@ const deleteModul = async (req, res) => {
   }
 
   try {
-    const existingRes = await pool.query(
-      `SELECT id_modul, nidn, file_path
-       FROM v_daftar_modul
-       WHERE id_modul = $1`,
-      [modulId]
-    );
+    const existing = await Modul.findByPk(modulId, {
+      attributes: ['id_modul', 'nidn', 'file_path'],
+    });
 
-    if (existingRes.rows.length === 0) {
+    if (!existing) {
       return res.status(404).json({
         status: 'error',
         message: 'Modul tidak ditemukan.',
       });
     }
-
-    const existing = existingRes.rows[0];
 
     if (req.user.role === 'DOSEN') {
       const dosenNidn = await getDosenNidn(req.user.id_akun);
@@ -456,10 +470,18 @@ const deleteModul = async (req, res) => {
       }
     }
 
-    const spResult = await pool.query('CALL sp_hapus_modul($1, NULL)', [modulId]);
-    const filePathLama = spResult.rows[0]?.p_file_path_lama || existing.file_path;
+    const deletedCount = await Modul.destroy({
+      where: { id_modul: modulId },
+    });
 
-    safeUnlink(resolveSafeUploadPath(filePathLama));
+    if (deletedCount === 0) {
+      return res.status(404).json({
+        status: 'error',
+        message: `Modul dengan ID ${modulId} tidak ditemukan.`,
+      });
+    }
+
+    safeUnlink(resolveSafeUploadPath(existing.file_path));
 
     return res.status(200).json({
       status: 'success',
