@@ -1,5 +1,6 @@
 const bcrypt = require('bcryptjs');
-const pool = require('../config/db');
+const { Op } = require('sequelize');
+const { sequelize, Akun, Tu, Dosen, Mahasiswa } = require('../models');
 const { mapPgError } = require('../utils/pgErrorHelper');
 
 const VALID_ROLES = ['ADMIN', 'DOSEN', 'MAHASISWA'];
@@ -14,19 +15,53 @@ const MAX_LENGTH_BY_ROLE = {
   MAHASISWA: { field: 'nim', label: 'NIM', max: 11 },
 };
 
+const PROFILE_INCLUDES = [
+  { model: Tu, as: 'profilTu', attributes: ['nip', 'nama_tu'] },
+  { model: Dosen, as: 'profilDosen', attributes: ['nidn', 'nama_dosen'] },
+  { model: Mahasiswa, as: 'profilMahasiswa', attributes: ['nim', 'nama_mhs', 'kelas'] },
+];
+
 const parsePositiveInt = (raw) => {
   const num = Number(raw);
   return Number.isInteger(num) && num > 0 ? num : null;
 };
 
-const getAdminNip = async (idAkunAdmin) => {
-  const res = await pool.query(
-    `SELECT nomor_induk
-     FROM v_profil_pengguna
-     WHERE id_akun = $1 AND role = 'ADMIN'`,
-    [idAkunAdmin]
-  );
-  return res.rows[0]?.nomor_induk || null;
+const buildHttpError = (statusCode, message) => {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+};
+
+const formatUserFromAkun = (akun) => {
+  if (!akun) return null;
+
+  let nama_lengkap = null;
+  let nomor_induk = null;
+  let kelas = null;
+
+  if (akun.role === 'ADMIN') {
+    nama_lengkap = akun.profilTu?.nama_tu || null;
+    nomor_induk = akun.profilTu?.nip || null;
+  } else if (akun.role === 'DOSEN') {
+    nama_lengkap = akun.profilDosen?.nama_dosen || null;
+    nomor_induk = akun.profilDosen?.nidn || null;
+  } else if (akun.role === 'MAHASISWA') {
+    nama_lengkap = akun.profilMahasiswa?.nama_mhs || null;
+    nomor_induk = akun.profilMahasiswa?.nim || null;
+    kelas = akun.profilMahasiswa?.kelas || null;
+  }
+
+  return {
+    id_akun: akun.id_akun,
+    nip_tu: akun.nip_tu,
+    email: akun.email,
+    role: akun.role,
+    nama_lengkap,
+    nomor_induk,
+    kelas,
+    created_at: akun.created_at,
+    updated_at: akun.updated_at,
+  };
 };
 
 const extractRoleFields = (body, role) => {
@@ -100,14 +135,42 @@ const validateKelas = (rawValue) => {
   return { value: clean };
 };
 
+const destroyProfileByRole = async (role, idAkun, transaction) => {
+  if (role === 'ADMIN') {
+    await Tu.destroy({ where: { id_akun: idAkun }, transaction });
+  } else if (role === 'DOSEN') {
+    await Dosen.destroy({ where: { id_akun: idAkun }, transaction });
+  } else if (role === 'MAHASISWA') {
+    await Mahasiswa.destroy({ where: { id_akun: idAkun }, transaction });
+  }
+};
+
+const createProfileByRole = async (role, idAkun, nomorInduk, namaLengkap, kelas, transaction) => {
+  if (role === 'ADMIN') {
+    await Tu.create(
+      { nip: nomorInduk, id_akun: idAkun, nama_tu: namaLengkap },
+      { transaction }
+    );
+  } else if (role === 'DOSEN') {
+    await Dosen.create(
+      { nidn: nomorInduk, id_akun: idAkun, nama_dosen: namaLengkap },
+      { transaction }
+    );
+  } else if (role === 'MAHASISWA') {
+    await Mahasiswa.create(
+      { nim: nomorInduk, id_akun: idAkun, nama_mhs: namaLengkap, kelas },
+      { transaction }
+    );
+  }
+};
+
 // GET /api/users?search=...&role=...
 const getAllUsers = async (req, res) => {
   try {
     const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
     const roleRaw = typeof req.query.role === 'string' ? req.query.role.trim().toUpperCase() : '';
 
-    const conditions = [];
-    const params = [];
+    const where = {};
 
     if (roleRaw) {
       if (!VALID_ROLES.includes(roleRaw)) {
@@ -116,30 +179,32 @@ const getAllUsers = async (req, res) => {
           message: 'Filter role tidak valid. Gunakan ADMIN, DOSEN, atau MAHASISWA.',
         });
       }
-      params.push(roleRaw);
-      conditions.push(`role = $${params.length}`);
+      where.role = roleRaw;
     }
 
     if (search) {
-      params.push(`%${search}%`);
-      const idx = params.length;
-      conditions.push(
-        `(email ILIKE $${idx} OR nama_lengkap ILIKE $${idx} OR nomor_induk ILIKE $${idx})`
-      );
+      const pattern = `%${search}%`;
+      where[Op.or] = [
+        { email: { [Op.iLike]: pattern } },
+        { '$profilTu.nama_tu$': { [Op.iLike]: pattern } },
+        { '$profilTu.nip$': { [Op.iLike]: pattern } },
+        { '$profilDosen.nama_dosen$': { [Op.iLike]: pattern } },
+        { '$profilDosen.nidn$': { [Op.iLike]: pattern } },
+        { '$profilMahasiswa.nama_mhs$': { [Op.iLike]: pattern } },
+        { '$profilMahasiswa.nim$': { [Op.iLike]: pattern } },
+      ];
     }
 
-    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const result = await pool.query(
-      `SELECT id_akun, nip_tu, email, role, nama_lengkap, nomor_induk, kelas, created_at, updated_at
-       FROM v_profil_pengguna
-       ${whereClause}
-       ORDER BY id_akun DESC`,
-      params
-    );
+    const users = await Akun.findAll({
+      where,
+      include: PROFILE_INCLUDES,
+      order: [['id_akun', 'DESC']],
+      subQuery: false,
+    });
 
     return res.status(200).json({
       status: 'success',
-      data: result.rows,
+      data: users.map(formatUserFromAkun),
     });
   } catch (err) {
     console.error('getAllUsers error:', err);
@@ -162,14 +227,11 @@ const getUserById = async (req, res) => {
   }
 
   try {
-    const result = await pool.query(
-      `SELECT id_akun, nip_tu, email, role, nama_lengkap, nomor_induk, kelas, created_at, updated_at
-       FROM v_profil_pengguna
-       WHERE id_akun = $1`,
-      [userId]
-    );
+    const user = await Akun.findByPk(userId, {
+      include: PROFILE_INCLUDES,
+    });
 
-    if (result.rows.length === 0) {
+    if (!user) {
       return res.status(404).json({
         status: 'error',
         message: 'Pengguna tidak ditemukan.',
@@ -178,7 +240,7 @@ const getUserById = async (req, res) => {
 
     return res.status(200).json({
       status: 'success',
-      data: result.rows[0],
+      data: formatUserFromAkun(user),
     });
   } catch (err) {
     console.error('getUserById error:', err);
@@ -212,10 +274,10 @@ const createUser = async (req, res) => {
       });
     }
 
-    if (passwordRaw.length < 6) {
+    if (passwordRaw.length < 6 || passwordRaw.length > 72) {
       return res.status(400).json({
         status: 'error',
-        message: 'Password minimal 6 karakter.',
+        message: 'Password harus memiliki panjang 6 sampai 72 karakter.',
       });
     }
 
@@ -246,36 +308,71 @@ const createUser = async (req, res) => {
       kelasClean = kelasRes.value;
     }
 
-    // Ambil NIP terbaru Admin pembuat dari VIEW (bukan langsung dari claim JWT lama)
-    const adminNip = await getAdminNip(req.user.id_akun);
-    if (!adminNip) {
-      return res.status(403).json({
-        status: 'error',
-        message: 'Data Admin (TU) pembuat tidak ditemukan.',
-      });
-    }
-
     const passwordHash = await bcrypt.hash(passwordRaw, 10);
 
-    const spResult = await pool.query(
-      'CALL sp_tambah_pengguna($1, $2, $3, $4, $5, $6, $7, NULL)',
-      [adminNip, emailRaw, passwordHash, roleClean, nomorRes.value, namaRes.value, kelasClean]
-    );
+    const newIdAkun = await sequelize.transaction(async (t) => {
+      // Ambil NIP terbaru Admin pembuat langsung dari DB (bukan claim JWT lama)
+      const adminTu = await Tu.findOne({
+        where: { id_akun: req.user.id_akun },
+        attributes: ['nip'],
+        transaction: t,
+      });
 
-    const newIdAkun = spResult.rows[0]?.p_id_akun;
-    const createdRes = await pool.query(
-      `SELECT id_akun, nip_tu, email, role, nama_lengkap, nomor_induk, kelas, created_at, updated_at
-       FROM v_profil_pengguna
-       WHERE id_akun = $1`,
-      [newIdAkun]
-    );
+      if (!adminTu) {
+        throw buildHttpError(403, 'Data Admin (TU) pembuat tidak ditemukan.');
+      }
+
+      const existingEmail = await Akun.findOne({
+        where: sequelize.where(
+          sequelize.fn('LOWER', sequelize.col('Akun.email')),
+          emailRaw
+        ),
+        attributes: ['id_akun'],
+        transaction: t,
+      });
+
+      if (existingEmail) {
+        throw buildHttpError(409, 'Email sudah terdaftar.');
+      }
+
+      const akunBaru = await Akun.create(
+        {
+          nip_tu: adminTu.nip,
+          email: emailRaw,
+          password: passwordHash,
+          role: roleClean,
+        },
+        { transaction: t }
+      );
+
+      await createProfileByRole(
+        roleClean,
+        akunBaru.id_akun,
+        nomorRes.value,
+        namaRes.value,
+        kelasClean,
+        t
+      );
+
+      return akunBaru.id_akun;
+    });
+
+    const createdUser = await Akun.findByPk(newIdAkun, {
+      include: PROFILE_INCLUDES,
+    });
 
     return res.status(201).json({
       status: 'success',
       message: 'Data pengguna berhasil ditambahkan.',
-      data: createdRes.rows[0] || { id_akun: newIdAkun },
+      data: formatUserFromAkun(createdUser) || { id_akun: newIdAkun },
     });
   } catch (err) {
+    if (err.statusCode) {
+      return res.status(err.statusCode).json({
+        status: 'error',
+        message: err.message,
+      });
+    }
     console.error('createUser error:', err);
     const mapped = mapPgError(err, 'Gagal menambahkan data pengguna.');
     return res.status(mapped.status).json({
@@ -296,14 +393,11 @@ const updateUser = async (req, res) => {
   }
 
   try {
-    const existingRes = await pool.query(
-      `SELECT id_akun, role
-       FROM v_profil_pengguna
-       WHERE id_akun = $1`,
-      [userId]
-    );
+    const existingAkun = await Akun.findByPk(userId, {
+      attributes: ['id_akun', 'role'],
+    });
 
-    if (existingRes.rows.length === 0) {
+    if (!existingAkun) {
       return res.status(404).json({
         status: 'error',
         message: 'Pengguna tidak ditemukan.',
@@ -311,7 +405,7 @@ const updateUser = async (req, res) => {
     }
 
     const body = req.body || {};
-    const roleLama = existingRes.rows[0].role;
+    const roleLama = existingAkun.role;
     const roleInput =
       body.role !== undefined && body.role !== null && String(body.role).trim() !== ''
         ? String(body.role).trim().toUpperCase()
@@ -351,10 +445,10 @@ const updateUser = async (req, res) => {
           message: 'Password tidak boleh hanya spasi.',
         });
       }
-      if (body.password.length < 6) {
+      if (body.password.length < 6 || body.password.length > 72) {
         return res.status(400).json({
           status: 'error',
-          message: 'Password minimal 6 karakter.',
+          message: 'Password harus memiliki panjang 6 sampai 72 karakter.',
         });
       }
       passwordHash = await bcrypt.hash(body.password, 10);
@@ -393,29 +487,67 @@ const updateUser = async (req, res) => {
       kelasClean = kelasRes.value;
     }
 
-    await pool.query('CALL sp_ubah_pengguna($1, $2, $3, $4, $5, $6, $7)', [
-      userId,
-      emailClean,
-      passwordHash,
-      roleInput,
-      nomorIndukClean,
-      namaLengkapClean,
-      kelasClean,
-    ]);
+    await sequelize.transaction(async (t) => {
+      const akunUpdate = { role: roleInput };
+      if (emailClean !== null) akunUpdate.email = emailClean;
+      if (passwordHash !== null) akunUpdate.password = passwordHash;
 
-    const updatedRes = await pool.query(
-      `SELECT id_akun, nip_tu, email, role, nama_lengkap, nomor_induk, kelas, created_at, updated_at
-       FROM v_profil_pengguna
-       WHERE id_akun = $1`,
-      [userId]
-    );
+      await Akun.update(akunUpdate, {
+        where: { id_akun: userId },
+        transaction: t,
+      });
+
+      if (isRoleBerubah) {
+        await destroyProfileByRole(roleLama, userId, t);
+        await createProfileByRole(
+          roleInput,
+          userId,
+          nomorIndukClean,
+          namaLengkapClean,
+          kelasClean,
+          t
+        );
+      } else if (roleInput === 'ADMIN') {
+        const tuUpdate = {};
+        if (nomorIndukClean !== null) tuUpdate.nip = nomorIndukClean;
+        if (namaLengkapClean !== null) tuUpdate.nama_tu = namaLengkapClean;
+        if (Object.keys(tuUpdate).length > 0) {
+          await Tu.update(tuUpdate, { where: { id_akun: userId }, transaction: t });
+        }
+      } else if (roleInput === 'DOSEN') {
+        const dosenUpdate = {};
+        if (nomorIndukClean !== null) dosenUpdate.nidn = nomorIndukClean;
+        if (namaLengkapClean !== null) dosenUpdate.nama_dosen = namaLengkapClean;
+        if (Object.keys(dosenUpdate).length > 0) {
+          await Dosen.update(dosenUpdate, { where: { id_akun: userId }, transaction: t });
+        }
+      } else if (roleInput === 'MAHASISWA') {
+        const mhsUpdate = {};
+        if (nomorIndukClean !== null) mhsUpdate.nim = nomorIndukClean;
+        if (namaLengkapClean !== null) mhsUpdate.nama_mhs = namaLengkapClean;
+        if (kelasClean !== null) mhsUpdate.kelas = kelasClean;
+        if (Object.keys(mhsUpdate).length > 0) {
+          await Mahasiswa.update(mhsUpdate, { where: { id_akun: userId }, transaction: t });
+        }
+      }
+    });
+
+    const updatedUser = await Akun.findByPk(userId, {
+      include: PROFILE_INCLUDES,
+    });
 
     return res.status(200).json({
       status: 'success',
       message: 'Data pengguna berhasil diperbarui.',
-      data: updatedRes.rows[0],
+      data: formatUserFromAkun(updatedUser),
     });
   } catch (err) {
+    if (err.statusCode) {
+      return res.status(err.statusCode).json({
+        status: 'error',
+        message: err.message,
+      });
+    }
     console.error('updateUser error:', err);
     const mapped = mapPgError(err, 'Gagal memperbarui data pengguna.');
     return res.status(mapped.status).json({
@@ -436,7 +568,23 @@ const deleteUser = async (req, res) => {
   }
 
   try {
-    await pool.query('CALL sp_hapus_pengguna($1, $2)', [userId, req.user.id_akun]);
+    if (userId === req.user.id_akun) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Anda tidak dapat menghapus akun Anda sendiri yang sedang aktif digunakan.',
+      });
+    }
+
+    const deletedCount = await Akun.destroy({
+      where: { id_akun: userId },
+    });
+
+    if (deletedCount === 0) {
+      return res.status(404).json({
+        status: 'error',
+        message: `Pengguna dengan ID ${userId} tidak ditemukan.`,
+      });
+    }
 
     return res.status(200).json({
       status: 'success',
