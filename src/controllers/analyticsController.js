@@ -1,4 +1,12 @@
-const pool = require('../config/db');
+const { Op } = require('sequelize');
+const {
+  sequelize,
+  HasilChallenge,
+  Challenge,
+  Modul,
+  Dosen,
+  Mahasiswa,
+} = require('../models');
 const { mapPgError } = require('../utils/pgErrorHelper');
 
 const PG_INT_MAX = 2147483647;
@@ -15,19 +23,37 @@ const LABEL_PREDIKAT = {
   E: 'Poor',
 };
 
+const BOBOT_PREDIKAT = {
+  A: 4.0,
+  AB: 3.5,
+  B: 3.0,
+  BC: 2.5,
+  C: 2.0,
+  D: 1.0,
+  E: 0.0,
+};
+
 const parsePositiveInt = (raw) => {
   const num = Number(raw);
   return Number.isInteger(num) && num > 0 && num <= PG_INT_MAX ? num : null;
 };
 
 const getUserNomorInduk = async (idAkun, expectedRole) => {
-  const res = await pool.query(
-    `SELECT nomor_induk
-     FROM v_profil_pengguna
-     WHERE id_akun = $1 AND role = $2`,
-    [idAkun, expectedRole]
-  );
-  return res.rows[0]?.nomor_induk || null;
+  if (expectedRole === 'DOSEN') {
+    const dosen = await Dosen.findOne({
+      where: { id_akun: idAkun },
+      attributes: ['nidn'],
+    });
+    return dosen?.nidn || null;
+  }
+  if (expectedRole === 'MAHASISWA') {
+    const mhs = await Mahasiswa.findOne({
+      where: { id_akun: idAkun },
+      attributes: ['nim'],
+    });
+    return mhs?.nim || null;
+  }
+  return null;
 };
 
 const buildDistribusiPredikat = (rows) => {
@@ -43,20 +69,20 @@ const buildDistribusiPredikat = (rows) => {
 const formatProgresRow = (row) => ({
   id_hasil: row.id_hasil,
   id_challenge: row.id_challenge,
-  judul_challenge: row.judul_challenge,
-  id_modul: row.id_modul,
-  judul_modul: row.judul_modul,
-  nidn: row.nidn,
-  nama_dosen: row.nama_dosen,
+  judul_challenge: row.challenge?.judul_challenge || null,
+  id_modul: row.challenge?.id_modul || null,
+  judul_modul: row.challenge?.modul?.judul_modul || null,
+  nidn: row.challenge?.nidn || null,
+  nama_dosen: row.challenge?.dosen?.nama_dosen || null,
   nim: row.nim,
-  nama_mhs: row.nama_mhs,
-  kelas: row.kelas,
+  nama_mhs: row.mahasiswa?.nama_mhs || null,
+  kelas: row.mahasiswa?.kelas || null,
   skor_mentah: Number(row.skor_mentah),
   skor_akhir: Number(row.skor_akhir),
   jumlah_percobaan: Number(row.jumlah_percobaan),
   predikat: row.predikat,
   label_predikat: LABEL_PREDIKAT[row.predikat] || null,
-  bobot_nilai: Number(row.bobot_nilai),
+  bobot_nilai: BOBOT_PREDIKAT[row.predikat] !== undefined ? BOBOT_PREDIKAT[row.predikat] : 0,
   submitted_at: row.submitted_at,
   updated_at: row.updated_at,
 });
@@ -65,12 +91,12 @@ const formatRingkasanChallengeRow = (row) => ({
   id_challenge: row.id_challenge,
   judul_challenge: row.judul_challenge,
   id_modul: row.id_modul,
-  judul_modul: row.judul_modul,
-  jumlah_peserta: Number(row.jumlah_peserta),
-  rata_rata_skor_akhir: Number(row.rata_rata_skor_akhir),
-  skor_tertinggi: Number(row.skor_tertinggi),
-  skor_terendah: Number(row.skor_terendah),
-  rata_rata_percobaan: Number(row.rata_rata_percobaan),
+  judul_modul: row.modul?.judul_modul || null,
+  jumlah_peserta: Number(row.get('jumlah_peserta') || 0),
+  rata_rata_skor_akhir: Number(row.get('rata_rata_skor_akhir') || 0),
+  skor_tertinggi: Number(row.get('skor_tertinggi') || 0),
+  skor_terendah: Number(row.get('skor_terendah') || 0),
+  rata_rata_percobaan: Number(row.get('rata_rata_percobaan') || 0),
 });
 
 // GET /api/analytics/progress?id_challenge=...&id_modul=...&kelas=...&predikat=...&search=...
@@ -84,11 +110,10 @@ const getClassProgressAnalytics = async (req, res) => {
       });
     }
 
-    const progresConditions = ['nidn = $1'];
-    const progresParams = [dosenNidn];
-
-    const summaryConditions = ['c.nidn = $1'];
-    const summaryParams = [dosenNidn];
+    const progresWhere = {};
+    const challengeWhere = { nidn: dosenNidn };
+    const summaryWhere = { nidn: dosenNidn };
+    const mhsWhere = {};
 
     if (req.query.id_challenge !== undefined && String(req.query.id_challenge).trim() !== '') {
       const idChallenge = parsePositiveInt(req.query.id_challenge);
@@ -98,11 +123,8 @@ const getClassProgressAnalytics = async (req, res) => {
           message: 'Filter id_challenge tidak valid.',
         });
       }
-      progresParams.push(idChallenge);
-      progresConditions.push(`id_challenge = $${progresParams.length}`);
-
-      summaryParams.push(idChallenge);
-      summaryConditions.push(`r.id_challenge = $${summaryParams.length}`);
+      progresWhere.id_challenge = idChallenge;
+      summaryWhere.id_challenge = idChallenge;
     }
 
     if (req.query.id_modul !== undefined && String(req.query.id_modul).trim() !== '') {
@@ -113,11 +135,8 @@ const getClassProgressAnalytics = async (req, res) => {
           message: 'Filter id_modul tidak valid.',
         });
       }
-      progresParams.push(idModul);
-      progresConditions.push(`id_modul = $${progresParams.length}`);
-
-      summaryParams.push(idModul);
-      summaryConditions.push(`r.id_modul = $${summaryParams.length}`);
+      challengeWhere.id_modul = idModul;
+      summaryWhere.id_modul = idModul;
     }
 
     if (req.query.kelas !== undefined && String(req.query.kelas).trim() !== '') {
@@ -128,8 +147,7 @@ const getClassProgressAnalytics = async (req, res) => {
           message: 'Filter kelas harus berupa 1 huruf abjad (A-Z).',
         });
       }
-      progresParams.push(kelas);
-      progresConditions.push(`kelas = $${progresParams.length}`);
+      mhsWhere.kelas = kelas;
     }
 
     if (req.query.predikat !== undefined && String(req.query.predikat).trim() !== '') {
@@ -140,43 +158,123 @@ const getClassProgressAnalytics = async (req, res) => {
           message: 'Filter predikat tidak valid. Gunakan A, AB, B, BC, C, D, atau E.',
         });
       }
-      progresParams.push(predikat);
-      progresConditions.push(`predikat = $${progresParams.length}`);
+      progresWhere.predikat = predikat;
     }
 
     const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
     if (search) {
-      progresParams.push(`%${search}%`);
-      const idx = progresParams.length;
-      progresConditions.push(
-        `(nim ILIKE $${idx} OR nama_mhs ILIKE $${idx} OR judul_challenge ILIKE $${idx} OR judul_modul ILIKE $${idx})`
-      );
+      const pattern = `%${search}%`;
+      progresWhere[Op.or] = [
+        { nim: { [Op.iLike]: pattern } },
+        { '$mahasiswa.nama_mhs$': { [Op.iLike]: pattern } },
+        { '$challenge.judul_challenge$': { [Op.iLike]: pattern } },
+        { '$challenge.modul.judul_modul$': { [Op.iLike]: pattern } },
+      ];
     }
 
-    const [progresRes, summaryRes] = await Promise.all([
-      pool.query(
-        `SELECT id_hasil, id_challenge, judul_challenge, id_modul, judul_modul,
-                nidn, nama_dosen, nim, nama_mhs, kelas,
-                skor_mentah, skor_akhir, jumlah_percobaan, predikat, bobot_nilai,
-                submitted_at, updated_at
-         FROM v_progres_challenge
-         WHERE ${progresConditions.join(' AND ')}
-         ORDER BY submitted_at DESC`,
-        progresParams
-      ),
-      pool.query(
-        `SELECT r.id_challenge, r.judul_challenge, r.id_modul, r.judul_modul,
-                r.jumlah_peserta, r.rata_rata_skor_akhir, r.skor_tertinggi,
-                r.skor_terendah, r.rata_rata_percobaan
-         FROM v_ringkasan_analitik_challenge r
-         INNER JOIN v_daftar_challenge c ON c.id_challenge = r.id_challenge
-         WHERE ${summaryConditions.join(' AND ')}
-         ORDER BY r.id_challenge DESC`,
-        summaryParams
-      ),
+    const [progresRows, summaryRows] = await Promise.all([
+      HasilChallenge.findAll({
+        where: progresWhere,
+        include: [
+          {
+            model: Mahasiswa,
+            as: 'mahasiswa',
+            attributes: ['nim', 'nama_mhs', 'kelas'],
+            where: Object.keys(mhsWhere).length > 0 ? mhsWhere : undefined,
+            required: true,
+          },
+          {
+            model: Challenge,
+            as: 'challenge',
+            attributes: ['id_challenge', 'judul_challenge', 'id_modul', 'nidn'],
+            where: challengeWhere,
+            required: true,
+            include: [
+              {
+                model: Modul,
+                as: 'modul',
+                attributes: ['judul_modul'],
+                required: true,
+              },
+              {
+                model: Dosen,
+                as: 'dosen',
+                attributes: ['nama_dosen'],
+                required: true,
+              },
+            ],
+          },
+        ],
+        order: [['submitted_at', 'DESC']],
+        subQuery: false,
+      }),
+      Challenge.findAll({
+        where: summaryWhere,
+        attributes: [
+          'id_challenge',
+          'judul_challenge',
+          'id_modul',
+          [
+            sequelize.cast(
+              sequelize.fn('COUNT', sequelize.col('hasilChallenge.id_hasil')),
+              'INTEGER'
+            ),
+            'jumlah_peserta',
+          ],
+          [
+            sequelize.fn(
+              'COALESCE',
+              sequelize.fn('ROUND', sequelize.fn('AVG', sequelize.col('hasilChallenge.skor_akhir')), 2),
+              0
+            ),
+            'rata_rata_skor_akhir',
+          ],
+          [
+            sequelize.fn(
+              'COALESCE',
+              sequelize.fn('MAX', sequelize.col('hasilChallenge.skor_akhir')),
+              0
+            ),
+            'skor_tertinggi',
+          ],
+          [
+            sequelize.fn(
+              'COALESCE',
+              sequelize.fn('MIN', sequelize.col('hasilChallenge.skor_akhir')),
+              0
+            ),
+            'skor_terendah',
+          ],
+          [
+            sequelize.fn(
+              'COALESCE',
+              sequelize.fn('ROUND', sequelize.fn('AVG', sequelize.col('hasilChallenge.jumlah_percobaan')), 2),
+              0
+            ),
+            'rata_rata_percobaan',
+          ],
+        ],
+        include: [
+          {
+            model: Modul,
+            as: 'modul',
+            attributes: ['judul_modul'],
+            required: true,
+          },
+          {
+            model: HasilChallenge,
+            as: 'hasilChallenge',
+            attributes: [],
+            required: false,
+          },
+        ],
+        group: ['Challenge.id_challenge', 'modul.id_modul'],
+        order: [['id_challenge', 'DESC']],
+        subQuery: false,
+      }),
     ]);
 
-    const detailProgres = progresRes.rows.map(formatProgresRow);
+    const detailProgres = progresRows.map(formatProgresRow);
     const totalPengumpulan = detailProgres.length;
     const totalMahasiswaUnik = new Set(detailProgres.map((r) => r.nim)).size;
     const rataRataSkorAkhir = totalPengumpulan > 0
@@ -200,7 +298,7 @@ const getClassProgressAnalytics = async (req, res) => {
           rata_rata_bobot: rataRataBobot,
           distribusi_predikat: buildDistribusiPredikat(detailProgres),
         },
-        ringkasan_per_challenge: summaryRes.rows.map(formatRingkasanChallengeRow),
+        ringkasan_per_challenge: summaryRows.map(formatRingkasanChallengeRow),
         detail_progres: detailProgres,
       },
     });
@@ -225,8 +323,8 @@ const getMyProgress = async (req, res) => {
       });
     }
 
-    const conditions = ['nim = $1'];
-    const params = [mhsNim];
+    const progresWhere = { nim: mhsNim };
+    const challengeWhere = {};
 
     if (req.query.id_challenge !== undefined && String(req.query.id_challenge).trim() !== '') {
       const idChallenge = parsePositiveInt(req.query.id_challenge);
@@ -236,8 +334,7 @@ const getMyProgress = async (req, res) => {
           message: 'Filter id_challenge tidak valid.',
         });
       }
-      params.push(idChallenge);
-      conditions.push(`id_challenge = $${params.length}`);
+      progresWhere.id_challenge = idChallenge;
     }
 
     if (req.query.id_modul !== undefined && String(req.query.id_modul).trim() !== '') {
@@ -248,34 +345,57 @@ const getMyProgress = async (req, res) => {
           message: 'Filter id_modul tidak valid.',
         });
       }
-      params.push(idModul);
-      conditions.push(`id_modul = $${params.length}`);
+      challengeWhere.id_modul = idModul;
     }
 
     const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
     if (search) {
-      params.push(`%${search}%`);
-      const idx = params.length;
-      conditions.push(`(judul_challenge ILIKE $${idx} OR judul_modul ILIKE $${idx})`);
+      const pattern = `%${search}%`;
+      progresWhere[Op.or] = [
+        { '$challenge.judul_challenge$': { [Op.iLike]: pattern } },
+        { '$challenge.modul.judul_modul$': { [Op.iLike]: pattern } },
+      ];
     }
 
-    const [riwayatRes, totalChallengeRes] = await Promise.all([
-      pool.query(
-        `SELECT id_hasil, id_challenge, judul_challenge, id_modul, judul_modul,
-                nidn, nama_dosen, nim, nama_mhs, kelas,
-                skor_mentah, skor_akhir, jumlah_percobaan, predikat, bobot_nilai,
-                submitted_at, updated_at
-         FROM v_progres_challenge
-         WHERE ${conditions.join(' AND ')}
-         ORDER BY submitted_at DESC`,
-        params
-      ),
-      pool.query(
-        'SELECT COUNT(*)::INTEGER AS total_challenge_tersedia FROM v_daftar_challenge'
-      ),
+    const [riwayatRows, totalChallengeTersedia] = await Promise.all([
+      HasilChallenge.findAll({
+        where: progresWhere,
+        include: [
+          {
+            model: Mahasiswa,
+            as: 'mahasiswa',
+            attributes: ['nim', 'nama_mhs', 'kelas'],
+            required: true,
+          },
+          {
+            model: Challenge,
+            as: 'challenge',
+            attributes: ['id_challenge', 'judul_challenge', 'id_modul', 'nidn'],
+            where: Object.keys(challengeWhere).length > 0 ? challengeWhere : undefined,
+            required: true,
+            include: [
+              {
+                model: Modul,
+                as: 'modul',
+                attributes: ['judul_modul'],
+                required: true,
+              },
+              {
+                model: Dosen,
+                as: 'dosen',
+                attributes: ['nama_dosen'],
+                required: true,
+              },
+            ],
+          },
+        ],
+        order: [['submitted_at', 'DESC']],
+        subQuery: false,
+      }),
+      Challenge.count(),
     ]);
 
-    const riwayat = riwayatRes.rows.map(formatProgresRow);
+    const riwayat = riwayatRows.map(formatProgresRow);
     const totalDikerjakan = riwayat.length;
     const rataRataSkorAkhir = totalDikerjakan > 0
       ? Number((riwayat.reduce((acc, r) => acc + r.skor_akhir, 0) / totalDikerjakan).toFixed(2))
@@ -291,7 +411,7 @@ const getMyProgress = async (req, res) => {
       status: 'success',
       data: {
         ringkasan: {
-          total_challenge_tersedia: totalChallengeRes.rows[0]?.total_challenge_tersedia || 0,
+          total_challenge_tersedia: totalChallengeTersedia,
           total_challenge_dikerjakan: totalDikerjakan,
           rata_rata_skor_akhir: rataRataSkorAkhir,
           rata_rata_bobot: rataRataBobot,
