@@ -1,3 +1,4 @@
+const path = require('path');
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
@@ -13,6 +14,7 @@ const challengeRoutes = require('./routes/challengeRoutes');
 const analyticsRoutes = require('./routes/analyticsRoutes');
 
 const app = express();
+const PUBLIC_DIR = path.join(__dirname, '../public');
 
 // Global Middlewares
 app.use(helmet());
@@ -21,8 +23,16 @@ app.use(morgan('dev'));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// Health Check Endpoint
+// Static Web UI Testbench
+app.use(express.static(PUBLIC_DIR));
+
+// Web UI Landing Page
 app.get('/', (req, res) => {
+  res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
+});
+
+// Health Check Endpoint
+app.get('/api/health', (req, res) => {
   res.status(200).json({
     status: 'success',
     message: 'Questify REST API v1.0 is running',

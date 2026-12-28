@@ -22,9 +22,8 @@ const openapiSpec = {
       '1. Jalankan `POST /api/auth/login` untuk memperoleh `accessToken` dan `refreshToken`.\n' +
       '2. Klik tombol **Authorize** di kanan atas, masukkan `accessToken` saja (tanpa awalan `Bearer `).\n' +
       '3. Uji endpoint sesuai hak akses role (`ADMIN`, `DOSEN`, atau `MAHASISWA`).\n\n' +
-      '**Catatan Kontrak Penting:**\n' +
-      '- `POST /api/auth/register` memakai field generik (`nomor_induk`, `nama_lengkap`, `kelas`).\n' +
-      '- `POST /api/users` & `PUT /api/users/{id}` memakai field spesifik per role (`nip`/`nama_tu`, `nidn`/`nama_dosen`, `nim`/`nama_mhs`, `kelas`).',
+      '**Catatan Kontrak:**\n' +
+      '- Pembuatan & pembaruan pengguna (`POST /api/users` & `PUT /api/users/{id}`) dikelola oleh `ADMIN` memakai field spesifik per role (`nip`/`nama_tu`, `nidn`/`nama_dosen`, `nim`/`nama_mhs`, `kelas`).',
   },
   servers: [
     {
@@ -38,7 +37,7 @@ const openapiSpec = {
   ],
   tags: [
     { name: 'Health', description: 'Pemeriksaan status server' },
-    { name: 'Auth', description: 'Autentikasi JWT, registrasi oleh Admin, refresh token, dan profil aktif' },
+    { name: 'Auth', description: 'Autentikasi JWT, refresh token, dan profil aktif' },
     { name: 'Users', description: 'Manajemen pengguna lintas role — khusus ADMIN (CRUDS)' },
     { name: 'Moduls', description: 'Manajemen modul pembelajaran PDF di Supabase Storage (CRUDS)' },
     { name: 'Challenges', description: 'Manajemen challenge beserta soal dan submit jawaban mahasiswa (CRUDS)' },
@@ -283,90 +282,6 @@ const openapiSpec = {
     },
 
     // ================= AUTH =================
-    '/api/auth/register': {
-      post: {
-        tags: ['Auth'],
-        summary: 'Registrasi akun pengguna baru (khusus ADMIN)',
-        description:
-          'Endpoint registrasi memakai field generik (`nomor_induk`, `nama_lengkap`, `kelas`). ' +
-          'NIP Admin/TU pembuat diambil otomatis dari database berdasarkan JWT yang aktif.',
-        security: [{ BearerAuth: [] }],
-        requestBody: {
-          required: true,
-          content: {
-            'application/json': {
-              schema: {
-                type: 'object',
-                required: ['email', 'password', 'role', 'nomor_induk', 'nama_lengkap'],
-                properties: {
-                  email: { type: 'string', format: 'email', maxLength: 100 },
-                  password: { type: 'string', minLength: 6, maxLength: 72 },
-                  role: { $ref: '#/components/schemas/RoleEnum' },
-                  nomor_induk: {
-                    type: 'string',
-                    description: 'Angka saja. Maks 18 digit (ADMIN/NIP), 10 digit (DOSEN/NIDN), 11 digit (MAHASISWA/NIM).',
-                  },
-                  nama_lengkap: {
-                    type: 'string',
-                    maxLength: 100,
-                    description: 'Hanya huruf dan spasi tunggal (tanpa angka/gelar/simbol).',
-                  },
-                  kelas: {
-                    type: 'string',
-                    nullable: true,
-                    description: 'Wajib 1 huruf kapital (A-Z) khusus role MAHASISWA.',
-                  },
-                },
-              },
-              example: {
-                email: 'mhs.baru@questify.ac.id',
-                password: 'password123',
-                role: 'MAHASISWA',
-                nomor_induk: '20240140199',
-                nama_lengkap: 'Andi Pratama',
-                kelas: 'B',
-              },
-            },
-          },
-        },
-        responses: {
-          201: {
-            description: 'Registrasi akun berhasil',
-            content: {
-              'application/json': {
-                schema: {
-                  type: 'object',
-                  properties: {
-                    status: { type: 'string', example: 'success' },
-                    message: { type: 'string', example: 'Registrasi akun berhasil.' },
-                    data: {
-                      type: 'object',
-                      properties: {
-                        id_akun: { type: 'integer', example: 4 },
-                        nip_tu: { type: 'string', example: '198501012010011001' },
-                        email: { type: 'string', example: 'mhs.baru@questify.ac.id' },
-                        role: { $ref: '#/components/schemas/RoleEnum' },
-                        profile: {
-                          oneOf: [
-                            { $ref: '#/components/schemas/ProfileTu' },
-                            { $ref: '#/components/schemas/ProfileDosen' },
-                            { $ref: '#/components/schemas/ProfileMahasiswa' },
-                          ],
-                        },
-                      },
-                    },
-                  },
-                },
-              },
-            },
-          },
-          400: errorResponse('Input tidak valid', 'email, password, role, nomor_induk, dan nama_lengkap wajib diisi.'),
-          401: errorResponse('Token tidak valid atau belum dikirim', 'Akses ditolak. Token tidak ditemukan.'),
-          403: errorResponse('Bukan role ADMIN atau profil TU tidak ditemukan', 'Akses ditolak. Role tidak memiliki izin.'),
-          409: errorResponse('Email atau nomor induk sudah terdaftar', 'Email sudah terdaftar.'),
-        },
-      },
-    },
     '/api/auth/login': {
       post: {
         tags: ['Auth'],
@@ -608,7 +523,7 @@ const openapiSpec = {
         tags: ['Users'],
         summary: 'Tambah pengguna baru (khusus ADMIN)',
         description:
-          'Berbeda dari `/api/auth/register`, endpoint ini memakai field spesifik per role:\n' +
+          'Endpoint ini memakai field spesifik per role:\n' +
           '- `ADMIN`: `nip`, `nama_tu`\n' +
           '- `DOSEN`: `nidn`, `nama_dosen`\n' +
           '- `MAHASISWA`: `nim`, `nama_mhs`, `kelas`',

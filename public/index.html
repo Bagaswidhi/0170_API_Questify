@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Questify API Testbench</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="bg-orb orb-1" aria-hidden="true"></div>
+  <div class="bg-orb orb-2" aria-hidden="true"></div>
+  <div class="bg-orb orb-3" aria-hidden="true"></div>
+
+  <!-- LOGIN VIEW -->
+  <main id="login-view" class="login-screen hidden">
+    <section class="glass login-card">
+      <div class="login-header">
+        <div class="brand-row">
+          <div class="brand-badge">Q</div>
+          <div>
+            <h1>Questify Testbench</h1>
+            <p class="muted">Live Console REST API &bull; PWS</p>
+          </div>
+        </div>
+        <span id="login-health-pill" class="pill pill-muted">Memeriksa API...</span>
+      </div>
+
+      <div id="login-error" class="alert alert-error hidden"></div>
+
+      <form id="login-form" class="form-stack" autocomplete="off">
+        <div class="field">
+          <label for="login-email">Email</label>
+          <input id="login-email" type="email" placeholder="contoh@questify.ac.id" required />
+        </div>
+        <div class="field">
+          <label for="login-password">Password</label>
+          <input id="login-password" type="password" placeholder="Masukkan password" required />
+        </div>
+        <button id="login-submit" type="submit" class="btn btn-primary btn-block">Masuk</button>
+      </form>
+
+      <div class="demo-section">
+        <p class="demo-title">Isi Cepat Akun Demo (Seed Database)</p>
+        <div class="demo-grid">
+          <button type="button" class="btn btn-ghost btn-sm" data-demo-role="ADMIN">Admin / TU</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-demo-role="DOSEN">Dosen</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-demo-role="MAHASISWA">Mahasiswa</button>
+        </div>
+      </div>
+
+      <div class="login-footer">
+        <a href="/api-docs" class="link-pill">Buka Swagger UI (/api-docs) &rarr;</a>
+        <a href="/api/health" target="_blank" rel="noopener" class="link-subtle">Health JSON</a>
+      </div>
+    </section>
+  </main>
+
+  <!-- AUTHENTICATED DASHBOARD VIEW -->
+  <div id="app-view" class="app-shell hidden">
+    <header class="glass topbar">
+      <div class="topbar-left">
+        <div class="brand-badge sm">Q</div>
+        <div class="topbar-brand-text">
+          <strong>Questify Testbench</strong>
+          <span id="topbar-health" class="status-inline muted">API: ...</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <a href="/api-docs" target="_blank" rel="noopener" class="btn btn-ghost btn-sm">Swagger Docs</a>
+        <button type="button" id="btn-refresh-token" class="btn btn-ghost btn-sm" title="Uji POST /api/auth/refresh">Refresh Token</button>
+        <button type="button" id="btn-profile" class="user-chip" title="Lihat /api/auth/me">
+          <span id="topbar-role-badge" class="role-badge">ROLE</span>
+          <span id="topbar-user-name">User</span>
+        </button>
+        <button type="button" id="btn-logout" class="btn btn-danger-soft btn-sm">Keluar</button>
+      </div>
+    </header>
+
+    <nav id="app-nav" class="glass nav-tabs" aria-label="Menu utama"></nav>
+
+    <main id="workspace" class="workspace"></main>
+  </div>
+
+  <!-- MODAL -->
+  <div id="modal-overlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div id="modal-dialog" class="glass modal-dialog">
+      <div class="modal-header">
+        <h2 id="modal-title">Modal</h2>
+        <button type="button" id="modal-close" class="icon-btn" aria-label="Tutup">&times;</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- TOAST -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
