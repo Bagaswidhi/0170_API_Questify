@@ -5,6 +5,7 @@ const morgan = require('morgan');
 require('dotenv').config();
 
 const connectDatabase = require('./config/db');
+const openapiSpec = require('./docs/openapi');
 const authRoutes = require('./routes/authRoutes');
 const userRoutes = require('./routes/userRoutes');
 const modulRoutes = require('./routes/modulRoutes');
@@ -20,9 +21,6 @@ app.use(morgan('dev'));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// Static folder untuk berkas modul PDF (lokal)
-// app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
-
 // Health Check Endpoint
 app.get('/', (req, res) => {
   res.status(200).json({
@@ -30,6 +28,61 @@ app.get('/', (req, res) => {
     message: 'Questify REST API v1.0 is running',
   });
 });
+
+// Dokumentasi API (Swagger UI + OpenAPI JSON)
+app.get('/api-docs.json', (req, res) => {
+  res.status(200).json(openapiSpec);
+});
+
+const buildSwaggerHtml = () => `<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Questify REST API Docs</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css" />
+</head>
+<body>
+  <div id="swagger-ui"></div>
+  <script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-standalone-preset.js"></script>
+  <script>
+    window.onload = () => {
+      window.ui = SwaggerUIBundle({
+        url: '/api-docs.json',
+        dom_id: '#swagger-ui',
+        presets: [SwaggerUIBundle.presets.apis, SwaggerUIStandalonePreset],
+        layout: 'StandaloneLayout',
+        persistAuthorization: true,
+      });
+    };
+  </script>
+</body>
+</html>`;
+
+if (process.env.VERCEL) {
+  app.get(['/api-docs', '/api-docs/'], (req, res) => {
+    res.removeHeader('Content-Security-Policy');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.status(200).send(buildSwaggerHtml());
+  });
+} else {
+  const swaggerUi = require('swagger-ui-express');
+  app.use(
+    '/api-docs',
+    (req, res, next) => {
+      res.removeHeader('Content-Security-Policy');
+      next();
+    },
+    swaggerUi.serve,
+    swaggerUi.setup(openapiSpec, {
+      customSiteTitle: 'Questify REST API Docs',
+      swaggerOptions: {
+        persistAuthorization: true,
+      },
+    })
+  );
+}
 
 // Routes
 app.use('/api/auth', authRoutes);
@@ -70,6 +123,7 @@ async function startServer() {
     await connectDatabase();
     app.listen(PORT, () => {
       console.log(`Server Questify berjalan pada http://localhost:${PORT}`);
+      console.log(`Swagger UI tersedia pada http://localhost:${PORT}/api-docs`);
     });
   } catch (err) {
     process.exit(1);
