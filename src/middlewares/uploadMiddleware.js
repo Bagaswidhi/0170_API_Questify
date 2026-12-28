@@ -1,24 +1,9 @@
-const crypto = require('crypto');
-const fs = require('fs');
 const path = require('path');
 const multer = require('multer');
 
-const UPLOAD_DIR = path.resolve(__dirname, '../../uploads');
 const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
 
-// Pastikan folder uploads/ selalu ada saat server dijalankan
-fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    cb(null, UPLOAD_DIR);
-  },
-  filename: (req, file, cb) => {
-    // Format contoh: modul-1766700000000-a1b2c3d4.pdf (~39 char, aman di VARCHAR(150))
-    const uniqueSuffix = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
-    cb(null, `modul-${uniqueSuffix}.pdf`);
-  },
-});
+const storage = multer.memoryStorage();
 
 const fileFilter = (req, file, cb) => {
   const ext = path.extname(file.originalname || '').toLowerCase();
@@ -41,8 +26,6 @@ const multerUpload = multer({
   },
 });
 
-// Wrapper middleware agar sesuai dengan { upload } di modulRoutes.js
-// dan otomatis mengembalikan error JSON 400 jika upload gagal
 const upload = (req, res, next) => {
   multerUpload.single('file')(req, res, (err) => {
     if (!err) return next();

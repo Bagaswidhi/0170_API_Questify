@@ -1,12 +1,11 @@
-const fs = require('fs');
+const crypto = require('crypto');
 const path = require('path');
 const { Op } = require('sequelize');
 const { sequelize, Modul, Dosen, Challenge } = require('../models');
+const { getSupabaseClient, MODUL_BUCKET } = require('../config/supabase');
 const { mapPgError } = require('../utils/pgErrorHelper');
 
 const PG_INT_MAX = 2147483647;
-const PROJECT_ROOT = path.resolve(__dirname, '../..');
-const UPLOAD_DIR = path.resolve(PROJECT_ROOT, 'uploads');
 
 const parsePositiveInt = (raw) => {
   const num = Number(raw);
@@ -75,42 +74,60 @@ const sanitizePdfDisplayName = (originalName) => {
   return `${truncatedBase}.pdf`;
 };
 
-const buildRelativeFilePath = (filename) => {
-  // Selalu pakai slash '/' agar portabel antara Windows & Linux
-  return path.posix.join('uploads', path.basename(filename));
+const buildStoragePath = () => {
+  const uniqueSuffix = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+  return `modul-${uniqueSuffix}.pdf`;
 };
 
-const resolveSafeUploadPath = (relativePath) => {
-  if (!relativePath || typeof relativePath !== 'string') return null;
-  const normalized = path.resolve(PROJECT_ROOT, relativePath);
-  if (!normalized.startsWith(UPLOAD_DIR + path.sep)) {
-    return null;
-  }
-  return normalized;
-};
-
-const isValidPdfFile = (absPath) => {
-  let fd;
-  try {
-    fd = fs.openSync(absPath, 'r');
-    const buffer = Buffer.alloc(5);
-    const bytesRead = fs.readSync(fd, buffer, 0, 5, 0);
-    return bytesRead === 5 && buffer.toString('ascii') === '%PDF-';
-  } catch {
+const isSafeStoragePath = (filePath) => {
+  if (!filePath || typeof filePath !== 'string') return false;
+  if (filePath.startsWith('/') || filePath.includes('\\') || filePath.includes('..')) {
     return false;
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
+  }
+  return true;
+};
+
+const isValidPdfBuffer = (buffer) => {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 5) return false;
+  return buffer.subarray(0, 5).toString('ascii') === '%PDF-';
+};
+
+const buildContentDisposition = (namaFile) => {
+  const cleanName = String(namaFile || 'modul.pdf').replace(/[\r\n"]/g, '_');
+  const safeAscii = cleanName.replace(/[^\x20-\x7E]/g, '_');
+  const encodedUtf8 = encodeURIComponent(cleanName);
+  return `attachment; filename="${safeAscii}"; filename*=UTF-8''${encodedUtf8}`;
+};
+
+const uploadPdfToStorage = async (storagePath, buffer) => {
+  const supabase = getSupabaseClient();
+  const { error } = await supabase.storage
+    .from(MODUL_BUCKET)
+    .upload(storagePath, buffer, {
+      contentType: 'application/pdf',
+      upsert: false,
+    });
+
+  if (error) {
+    console.error('Supabase upload error:', error);
+    const err = new Error('Gagal mengunggah file PDF ke penyimpanan server.');
+    err.statusCode = 502;
+    throw err;
   }
 };
 
-const safeUnlink = (absPath) => {
-  if (!absPath) return;
+const removeStorageFile = async (storagePath) => {
+  if (!isSafeStoragePath(storagePath)) return;
   try {
-    if (fs.existsSync(absPath)) {
-      fs.unlinkSync(absPath);
+    const supabase = getSupabaseClient();
+    const { error } = await supabase.storage
+      .from(MODUL_BUCKET)
+      .remove([storagePath]);
+    if (error) {
+      console.error('Gagal menghapus file di Supabase Storage:', storagePath, error.message);
     }
   } catch (err) {
-    console.error('Gagal menghapus file fisik:', absPath, err.message);
+    console.error('Exception saat menghapus file di Supabase Storage:', storagePath, err.message);
   }
 };
 
@@ -213,25 +230,46 @@ const downloadModul = async (req, res) => {
       });
     }
 
-    const absPath = resolveSafeUploadPath(modul.file_path);
-
-    if (!absPath || !fs.existsSync(absPath)) {
+    if (!isSafeStoragePath(modul.file_path)) {
       return res.status(404).json({
         status: 'error',
         message: 'File PDF modul tidak ditemukan di server.',
       });
     }
 
-    return res.download(absPath, modul.nama_file, (err) => {
-      if (err && !res.headersSent) {
-        console.error('downloadModul stream error:', err);
-        return res.status(500).json({
-          status: 'error',
-          message: 'Gagal mengunduh file modul.',
-        });
-      }
-    });
+    const supabase = getSupabaseClient();
+    const { data, error } = await supabase.storage
+      .from(MODUL_BUCKET)
+      .download(modul.file_path);
+
+    if (error || !data) {
+      console.error('Supabase download error:', error);
+      const errMsg = String(error?.message || '').toLowerCase();
+      const isNotFound =
+        error?.status === 404 ||
+        String(error?.statusCode) === '404' ||
+        errMsg.includes('not found');
+
+      return res.status(isNotFound ? 404 : 502).json({
+        status: 'error',
+        message: isNotFound
+          ? 'File PDF modul tidak ditemukan di server.'
+          : 'Gagal mengunduh file modul.',
+      });
+    }
+
+    const fileBuffer = Buffer.from(await data.arrayBuffer());
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', buildContentDisposition(modul.nama_file));
+    res.setHeader('Content-Length', fileBuffer.length);
+    return res.status(200).send(fileBuffer);
   } catch (err) {
+    if (err.statusCode) {
+      return res.status(err.statusCode).json({
+        status: 'error',
+        message: err.message,
+      });
+    }
     console.error('downloadModul error:', err);
     const mapped = mapPgError(err, 'Gagal mengunduh modul.');
     return res.status(mapped.status).json({
@@ -244,6 +282,7 @@ const downloadModul = async (req, res) => {
 // POST /api/moduls (multipart/form-data)
 const createModul = async (req, res) => {
   const uploadedFile = req.file;
+  let uploadedStoragePath = null;
 
   try {
     const body = req.body || {};
@@ -251,7 +290,6 @@ const createModul = async (req, res) => {
     const deskripsiClean = typeof body.deskripsi === 'string' ? body.deskripsi.trim() : '';
 
     if (!judulClean || judulClean.length > 100) {
-      safeUnlink(uploadedFile?.path);
       return res.status(400).json({
         status: 'error',
         message: 'Judul modul wajib diisi (maksimal 100 karakter).',
@@ -259,7 +297,6 @@ const createModul = async (req, res) => {
     }
 
     if (!deskripsiClean) {
-      safeUnlink(uploadedFile?.path);
       return res.status(400).json({
         status: 'error',
         message: 'Deskripsi modul wajib diisi.',
@@ -273,18 +310,15 @@ const createModul = async (req, res) => {
       });
     }
 
-    if (!isValidPdfFile(uploadedFile.path)) {
-      safeUnlink(uploadedFile.path);
+    if (!isValidPdfBuffer(uploadedFile.buffer)) {
       return res.status(400).json({
         status: 'error',
         message: 'Isi file bukan dokumen PDF yang valid.',
       });
     }
 
-    // Ambil NIDN terbaru dari tabel dosen (aman jika NIDN pernah diedit Admin)
     const dosenNidn = await getDosenNidn(req.user.id_akun);
     if (!dosenNidn) {
-      safeUnlink(uploadedFile.path);
       return res.status(403).json({
         status: 'error',
         message: 'Data dosen pembuat modul tidak ditemukan.',
@@ -292,14 +326,17 @@ const createModul = async (req, res) => {
     }
 
     const namaFileClean = sanitizePdfDisplayName(uploadedFile.originalname);
-    const relativeFilePath = buildRelativeFilePath(uploadedFile.filename);
+    const storagePath = buildStoragePath();
+
+    await uploadPdfToStorage(storagePath, uploadedFile.buffer);
+    uploadedStoragePath = storagePath;
 
     const modulBaru = await Modul.create({
       nidn: dosenNidn,
       judul_modul: judulClean,
       deskripsi: deskripsiClean,
       nama_file: namaFileClean,
-      file_path: relativeFilePath,
+      file_path: storagePath,
     });
 
     const createdModul = await Modul.findByPk(
@@ -313,7 +350,15 @@ const createModul = async (req, res) => {
       data: formatModul(createdModul) || { id_modul: modulBaru.id_modul },
     });
   } catch (err) {
-    safeUnlink(uploadedFile?.path);
+    if (uploadedStoragePath) {
+      await removeStorageFile(uploadedStoragePath);
+    }
+    if (err.statusCode) {
+      return res.status(err.statusCode).json({
+        status: 'error',
+        message: err.message,
+      });
+    }
     console.error('createModul error:', err);
     const mapped = mapPgError(err, 'Gagal menambahkan modul.');
     return res.status(mapped.status).json({
@@ -326,10 +371,10 @@ const createModul = async (req, res) => {
 // PUT /api/moduls/:id (multipart/form-data atau JSON jika tanpa ganti file)
 const updateModul = async (req, res) => {
   const uploadedFile = req.file;
+  let uploadedStoragePath = null;
   const modulId = parsePositiveInt(req.params.id);
 
   if (!modulId) {
-    safeUnlink(uploadedFile?.path);
     return res.status(400).json({
       status: 'error',
       message: 'ID modul tidak valid.',
@@ -342,7 +387,6 @@ const updateModul = async (req, res) => {
     });
 
     if (!existing) {
-      safeUnlink(uploadedFile?.path);
       return res.status(404).json({
         status: 'error',
         message: 'Modul tidak ditemukan.',
@@ -352,7 +396,6 @@ const updateModul = async (req, res) => {
     if (req.user.role === 'DOSEN') {
       const dosenNidn = await getDosenNidn(req.user.id_akun);
       if (!dosenNidn || dosenNidn !== existing.nidn) {
-        safeUnlink(uploadedFile?.path);
         return res.status(403).json({
           status: 'error',
           message: 'Anda hanya dapat mengubah modul milik Anda sendiri.',
@@ -365,7 +408,6 @@ const updateModul = async (req, res) => {
 
     if (body.judul_modul !== undefined && body.judul_modul !== null) {
       if (typeof body.judul_modul !== 'string' || body.judul_modul.trim() === '') {
-        safeUnlink(uploadedFile?.path);
         return res.status(400).json({
           status: 'error',
           message: 'Judul modul tidak boleh kosong.',
@@ -373,7 +415,6 @@ const updateModul = async (req, res) => {
       }
       const trimmed = body.judul_modul.trim();
       if (trimmed.length > 100) {
-        safeUnlink(uploadedFile?.path);
         return res.status(400).json({
           status: 'error',
           message: 'Judul modul maksimal 100 karakter.',
@@ -384,7 +425,6 @@ const updateModul = async (req, res) => {
 
     if (body.deskripsi !== undefined && body.deskripsi !== null) {
       if (typeof body.deskripsi !== 'string' || body.deskripsi.trim() === '') {
-        safeUnlink(uploadedFile?.path);
         return res.status(400).json({
           status: 'error',
           message: 'Deskripsi modul tidak boleh kosong.',
@@ -393,18 +433,19 @@ const updateModul = async (req, res) => {
       updatePayload.deskripsi = body.deskripsi.trim();
     }
 
-    let relativeFilePathBaru = null;
     if (uploadedFile) {
-      if (!isValidPdfFile(uploadedFile.path)) {
-        safeUnlink(uploadedFile.path);
+      if (!isValidPdfBuffer(uploadedFile.buffer)) {
         return res.status(400).json({
           status: 'error',
           message: 'Isi file bukan dokumen PDF yang valid.',
         });
       }
+      const newStoragePath = buildStoragePath();
+      await uploadPdfToStorage(newStoragePath, uploadedFile.buffer);
+      uploadedStoragePath = newStoragePath;
+
       updatePayload.nama_file = sanitizePdfDisplayName(uploadedFile.originalname);
-      relativeFilePathBaru = buildRelativeFilePath(uploadedFile.filename);
-      updatePayload.file_path = relativeFilePathBaru;
+      updatePayload.file_path = newStoragePath;
     }
 
     const oldFilePath = existing.file_path;
@@ -415,9 +456,9 @@ const updateModul = async (req, res) => {
       });
     }
 
-    // Hapus file fisik lama hanya setelah update database sukses
-    if (relativeFilePathBaru && relativeFilePathBaru !== oldFilePath) {
-      safeUnlink(resolveSafeUploadPath(oldFilePath));
+    // Hapus file lama di Supabase hanya setelah update DB sukses
+    if (uploadedStoragePath && uploadedStoragePath !== oldFilePath) {
+      await removeStorageFile(oldFilePath);
     }
 
     const updatedModul = await Modul.findByPk(modulId, buildModulDetailOptions());
@@ -428,7 +469,15 @@ const updateModul = async (req, res) => {
       data: formatModul(updatedModul),
     });
   } catch (err) {
-    safeUnlink(uploadedFile?.path);
+    if (uploadedStoragePath) {
+      await removeStorageFile(uploadedStoragePath);
+    }
+    if (err.statusCode) {
+      return res.status(err.statusCode).json({
+        status: 'error',
+        message: err.message,
+      });
+    }
     console.error('updateModul error:', err);
     const mapped = mapPgError(err, 'Gagal memperbarui modul.');
     return res.status(mapped.status).json({
@@ -481,7 +530,7 @@ const deleteModul = async (req, res) => {
       });
     }
 
-    safeUnlink(resolveSafeUploadPath(existing.file_path));
+    await removeStorageFile(existing.file_path);
 
     return res.status(200).json({
       status: 'success',
