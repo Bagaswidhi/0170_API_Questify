@@ -9,6 +9,18 @@ const NAMA_REGEX = /^[A-Za-z]+( [A-Za-z]+)*$/;
 const ANGKA_REGEX = /^[0-9]+$/;
 const KELAS_REGEX = /^[A-Z]$/;
 
+const { parseCsv } = require('../utils/csvParser');
+
+const IMPORT_USER_REQUIRED_HEADERS = [
+  'role',
+  'email',
+  'password',
+  'nomor_induk',
+  'nama_lengkap',
+  'kelas',
+];
+const MAX_IMPORT_USER_ROWS = 500;
+
 const MAX_LENGTH_BY_ROLE = {
   ADMIN: { field: 'nip', label: 'NIP', max: 18 },
   DOSEN: { field: 'nidn', label: 'NIDN', max: 10 },
@@ -600,10 +612,254 @@ const deleteUser = async (req, res) => {
   }
 };
 
+const findExistingNomorInduk = async (role, nomorInduk, transaction) => {
+  if (role === 'ADMIN') {
+    return Tu.findByPk(nomorInduk, { attributes: ['nip'], transaction });
+  }
+  if (role === 'DOSEN') {
+    return Dosen.findByPk(nomorInduk, { attributes: ['nidn'], transaction });
+  }
+  return Mahasiswa.findByPk(nomorInduk, { attributes: ['nim'], transaction });
+};
+
+const getRoleLabels = (role) => {
+  if (role === 'ADMIN') return { nomorLabel: 'NIP', namaLabel: 'Nama TU' };
+  if (role === 'DOSEN') return { nomorLabel: 'NIDN', namaLabel: 'Nama Dosen' };
+  return { nomorLabel: 'NIM', namaLabel: 'Nama Mahasiswa' };
+};
+
+// POST /api/users/import-csv
+const importUsersCsv = async (req, res) => {
+  try {
+    if (!req.file || !req.file.buffer) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'File CSV wajib diunggah menggunakan key "file".',
+      });
+    }
+
+    if (req.file.buffer.length === 0) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'File CSV yang diunggah kosong.',
+      });
+    }
+
+    // Cegah file biner (mis. .xlsx) yang sekadar diganti ekstensi menjadi .csv
+    if (req.file.buffer.includes(0)) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'File tidak terbaca sebagai teks CSV UTF-8 yang valid.',
+      });
+    }
+
+    let parsed;
+    try {
+      parsed = parseCsv(
+        req.file.buffer.toString('utf8'),
+        IMPORT_USER_REQUIRED_HEADERS
+      );
+    } catch (parseErr) {
+      return res.status(400).json({
+        status: 'error',
+        message: parseErr.message || 'Gagal membaca format file CSV.',
+      });
+    }
+
+    const { records } = parsed;
+    if (records.length === 0) {
+      return res.status(200).json({
+        status: 'success',
+        message: 'File CSV tidak memiliki baris data untuk diimpor.',
+        data: {
+          total_baris: 0,
+          berhasil: 0,
+          gagal: 0,
+          errors: [],
+        },
+      });
+    }
+
+    if (records.length > MAX_IMPORT_USER_ROWS) {
+      return res.status(400).json({
+        status: 'error',
+        message: `Jumlah baris maksimal per impor adalah ${MAX_IMPORT_USER_ROWS} pengguna.`,
+      });
+    }
+
+    // Pastikan akun Admin TU pembuat ada sebelum memproses baris
+    const adminTu = await Tu.findOne({
+      where: { id_akun: req.user.id_akun },
+      attributes: ['nip'],
+    });
+    if (!adminTu) {
+      return res.status(403).json({
+        status: 'error',
+        message: 'Data Admin (TU) pembuat tidak ditemukan.',
+      });
+    }
+
+    let berhasil = 0;
+    const errors = [];
+
+    for (const record of records) {
+      const { lineNumber, data, hasExtraColumns } = record;
+      const roleClean = typeof data.role === 'string' ? data.role.trim().toUpperCase() : '';
+      const emailClean = typeof data.email === 'string' ? data.email.trim().toLowerCase() : '';
+      const passwordRaw = typeof data.password === 'string' ? data.password : '';
+      const nomorIndukRaw = typeof data.nomor_induk === 'string' ? data.nomor_induk : '';
+      const namaLengkapRaw = typeof data.nama_lengkap === 'string' ? data.nama_lengkap : '';
+      const kelasRaw = typeof data.kelas === 'string' ? data.kelas : '';
+
+      const catatGagal = (pesan) => {
+        errors.push({
+          baris: lineNumber,
+          email: emailClean || null,
+          nomor_induk: nomorIndukRaw.trim() || null,
+          pesan,
+        });
+      };
+
+      if (hasExtraColumns) {
+        catatGagal('Jumlah kolom melebihi header CSV. Periksa pemisah koma/titik koma pada baris ini.');
+        continue;
+      }
+
+      if (!VALID_ROLES.includes(roleClean)) {
+        catatGagal('Role tidak valid. Gunakan ADMIN, DOSEN, atau MAHASISWA.');
+        continue;
+      }
+
+      if (!emailClean || !EMAIL_REGEX.test(emailClean) || emailClean.length > 100) {
+        catatGagal('Email wajib diisi dengan format valid (maksimal 100 karakter).');
+        continue;
+      }
+
+      if (!passwordRaw || passwordRaw.trim().length === 0) {
+        catatGagal('Password wajib diisi dan tidak boleh hanya spasi.');
+        continue;
+      }
+
+      if (passwordRaw.length < 6 || passwordRaw.length > 72) {
+        catatGagal('Password harus memiliki panjang 6 sampai 72 karakter.');
+        continue;
+      }
+
+      const { nomorLabel, namaLabel } = getRoleLabels(roleClean);
+      const nomorRes = validateNomorInduk(nomorIndukRaw, roleClean);
+      if (nomorRes.error) {
+        catatGagal(nomorRes.error);
+        continue;
+      }
+
+      const namaRes = validateNama(namaLengkapRaw, namaLabel);
+      if (namaRes.error) {
+        catatGagal(namaRes.error);
+        continue;
+      }
+
+      let kelasClean = null;
+      if (roleClean === 'MAHASISWA') {
+        const kelasRes = validateKelas(kelasRaw);
+        if (kelasRes.error) {
+          catatGagal(kelasRes.error);
+          continue;
+        }
+        kelasClean = kelasRes.value;
+      }
+
+      try {
+        // Hash dilakukan setelah seluruh validasi sinkron lolos agar hemat CPU
+        const passwordHash = await bcrypt.hash(passwordRaw, 10);
+
+        await sequelize.transaction(async (t) => {
+          const existingEmail = await Akun.findOne({
+            where: sequelize.where(
+              sequelize.fn('LOWER', sequelize.col('Akun.email')),
+              emailClean
+            ),
+            attributes: ['id_akun'],
+            transaction: t,
+          });
+          if (existingEmail) {
+            throw buildHttpError(409, `Email "${emailClean}" sudah terdaftar.`);
+          }
+
+          const existingNomor = await findExistingNomorInduk(roleClean, nomorRes.value, t);
+          if (existingNomor) {
+            throw buildHttpError(409, `${nomorLabel} "${nomorRes.value}" sudah terdaftar.`);
+          }
+
+          const akunBaru = await Akun.create(
+            {
+              nip_tu: adminTu.nip,
+              email: emailClean,
+              password: passwordHash,
+              role: roleClean,
+            },
+            { transaction: t }
+          );
+
+          await createProfileByRole(
+            roleClean,
+            akunBaru.id_akun,
+            nomorRes.value,
+            namaRes.value,
+            kelasClean,
+            t
+          );
+        });
+
+        berhasil++;
+      } catch (rowErr) {
+        if (rowErr.statusCode) {
+          catatGagal(rowErr.message);
+        } else {
+          const mapped = mapPgError(rowErr, 'Gagal menyimpan baris pengguna ke database.');
+          catatGagal(mapped.message);
+        }
+      }
+    }
+
+    const gagal = errors.length;
+    const totalBaris = records.length;
+
+    let status = 'success';
+    let message = `Berhasil mengimpor ${berhasil} pengguna dari ${totalBaris} baris.`;
+    if (berhasil > 0 && gagal > 0) {
+      status = 'partial';
+      message = `${berhasil} pengguna berhasil diimpor, ${gagal} baris gagal dan dilewati.`;
+    } else if (berhasil === 0 && gagal > 0) {
+      status = 'error';
+      message = `Tidak ada pengguna yang berhasil diimpor (${gagal} baris gagal).`;
+    }
+
+    // Tetap HTTP 200 agar frontend menampilkan dialog ringkasan & daftar baris gagal
+    return res.status(200).json({
+      status,
+      message,
+      data: {
+        total_baris: totalBaris,
+        berhasil,
+        gagal,
+        errors,
+      },
+    });
+  } catch (err) {
+    console.error('importUsersCsv error:', err);
+    const mapped = mapPgError(err, 'Gagal mengimpor file CSV pengguna.');
+    return res.status(mapped.status).json({
+      status: 'error',
+      message: mapped.message,
+    });
+  }
+};
+
 module.exports = {
   getAllUsers,
   getUserById,
   createUser,
   updateUser,
   deleteUser,
+  importUsersCsv,
 };
