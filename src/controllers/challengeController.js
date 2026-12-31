@@ -9,6 +9,17 @@ const {
   HasilChallenge,
 } = require('../models');
 const { mapPgError } = require('../utils/pgErrorHelper');
+const { parseCsv } = require('../utils/csvParser');
+
+const IMPORT_SOAL_REQUIRED_HEADERS = [
+  'pertanyaan',
+  'opsi_a',
+  'opsi_b',
+  'opsi_c',
+  'opsi_d',
+  'kunci_jawaban',
+];
+const MAX_IMPORT_SOAL_ROWS = 200;
 
 const PG_INT_MAX = 2147483647;
 const PG_SMALLINT_MAX = 32767;
@@ -789,6 +800,353 @@ const submitChallenge = async (req, res) => {
   }
 };
 
+// POST /api/challenges/import-csv (multipart/form-data: id_modul, judul_challenge, file)
+const importChallengeCsv = async (req, res) => {
+  if (!req.file || !req.file.buffer || req.file.buffer.length === 0) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'File CSV wajib diunggah dan tidak boleh kosong.',
+    });
+  }
+
+  if (req.file.buffer.includes(0)) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'File tidak valid atau bukan file teks CSV UTF-8.',
+    });
+  }
+
+  const body = req.body || {};
+  const idModul = parsePositiveInt(body.id_modul);
+  if (!idModul) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'id_modul wajib diisi dengan angka bulat positif yang valid.',
+    });
+  }
+
+  const judulRes = validateJudulChallenge(body.judul_challenge);
+  if (judulRes.error) {
+    return res.status(400).json({
+      status: 'error',
+      message: judulRes.error,
+    });
+  }
+
+  let parsed;
+  try {
+    const rawText = req.file.buffer.toString('utf8');
+    parsed = parseCsv(rawText, IMPORT_SOAL_REQUIRED_HEADERS);
+  } catch (err) {
+    return res.status(400).json({
+      status: 'error',
+      message: err.message || 'Format file CSV tidak valid.',
+    });
+  }
+
+  // Sesuaikan jika nama properti kembalian csvParser.js milikmu berbeda (mis. rows vs records)
+  const records = Array.isArray(parsed) ? parsed : (parsed?.records || parsed?.rows || []);
+
+  if (records.length === 0) {
+    return res.status(200).json({
+      status: 'error',
+      message: 'File CSV tidak memiliki baris data soal. Challenge tidak dibuat.',
+      data: {
+        challenge: null,
+        total_baris: 0,
+        berhasil: 0,
+        gagal: 0,
+        errors: [],
+      },
+    });
+  }
+
+  if (records.length > MAX_IMPORT_SOAL_ROWS) {
+    return res.status(400).json({
+      status: 'error',
+      message: `Jumlah baris soal melebihi batas maksimal ${MAX_IMPORT_SOAL_ROWS} soal per file.`,
+    });
+  }
+
+  try {
+    const modulCheck = await Modul.findByPk(idModul, {
+      attributes: ['id_modul'],
+    });
+    if (!modulCheck) {
+      return res.status(404).json({
+        status: 'error',
+        message: 'Modul yang dipilih tidak ditemukan.',
+      });
+    }
+
+    const dosenNidn = await getUserNomorInduk(req.user.id_akun, 'DOSEN');
+    if (!dosenNidn) {
+      return res.status(403).json({
+        status: 'error',
+        message: 'Data dosen pembuat challenge tidak ditemukan.',
+      });
+    }
+
+    const usedNomor = new Set();
+    const validSoal = [];
+    const errors = [];
+    const opsiKeys = ['opsi_a', 'opsi_b', 'opsi_c', 'opsi_d'];
+
+
+    const DEFAULT_SOAL_HEADERS = [
+      'nomor_soal',
+      'pertanyaan',
+      'opsi_a',
+      'opsi_b',
+      'opsi_c',
+      'opsi_d',
+      'kunci_jawaban',
+    ];
+    const parsedHeaders = Array.isArray(parsed?.headers)
+      ? parsed.headers.map((h) => String(h || '').replace(/^\uFEFF/, '').trim().toLowerCase())
+      : DEFAULT_SOAL_HEADERS;
+
+    const extractCsvRow = (entry) => {
+      const candidate =
+        entry?.row ??
+        entry?.data ??
+        entry?.values ??
+        entry?.fields ??
+        entry?.record ??
+        entry?.columns ??
+        entry?.cells ??
+        entry;
+
+      if (Array.isArray(candidate)) {
+        const obj = {};
+        parsedHeaders.forEach((h, idx) => {
+          if (h) obj[h] = candidate[idx];
+        });
+        return obj;
+      }
+
+      if (candidate && typeof candidate === 'object') {
+        const obj = {};
+        for (const [k, v] of Object.entries(candidate)) {
+          obj[String(k).replace(/^\uFEFF/, '').trim().toLowerCase()] = v;
+        }
+        return obj;
+      }
+
+      return {};
+    };
+    // Tahap 1: validasi setiap baris soal + duplikasi nomor_soal eksplisit
+    for (let i = 0; i < records.length; i++) {
+      const entry = records[i];
+      const lineNumber = entry?.lineNumber ?? entry?.baris ?? entry?.line ?? (i + 2);
+      const row = extractCsvRow(entry);
+      const hasExtraColumns = Boolean(entry?.hasExtraColumns);
+
+      if (i === 0 && !('pertanyaan' in row)) {
+        console.warn('[importChallengeCsv] Struktur entry parseCsv tidak dikenali:', JSON.stringify(entry));
+      }
+
+      const rawNomor = row?.nomor_soal !== undefined && row?.nomor_soal !== null
+        ? String(row.nomor_soal).trim()
+        : '';
+      const rawPertanyaan = typeof row?.pertanyaan === 'string'
+        ? row.pertanyaan.trim()
+        : (row?.pertanyaan !== undefined && row?.pertanyaan !== null ? String(row.pertanyaan).trim() : '');
+      const pertanyaanPreview = rawPertanyaan.length > 80
+        ? `${rawPertanyaan.slice(0, 77)}...`
+        : rawPertanyaan;
+
+      const pushError = (pesan) => {
+        errors.push({
+          baris: lineNumber,
+          nomor_soal: rawNomor || null,
+          pertanyaan: pertanyaanPreview || null,
+          pesan,
+        });
+      };
+
+      if (hasExtraColumns) {
+        pushError('Jumlah kolom melebihi header CSV. Bungkus teks yang mengandung koma dengan tanda kutip ganda (").');
+        continue;
+      }
+
+      let nomorSoal = null;
+      if (rawNomor !== '') {
+        if (!/^\d+$/.test(rawNomor)) {
+          pushError(`nomor_soal harus berupa angka bulat 1-${PG_SMALLINT_MAX}.`);
+          continue;
+        }
+        const parsedNomor = parsePositiveInt(rawNomor, PG_SMALLINT_MAX);
+        if (!parsedNomor) {
+          pushError(`nomor_soal harus berupa angka bulat 1-${PG_SMALLINT_MAX}.`);
+          continue;
+        }
+        if (usedNomor.has(parsedNomor)) {
+          pushError(`Nomor soal ${parsedNomor} terduplikasi di dalam file CSV.`);
+          continue;
+        }
+        nomorSoal = parsedNomor;
+      }
+
+      if (!rawPertanyaan) {
+        pushError('Pertanyaan wajib diisi.');
+        continue;
+      }
+
+      const opsiClean = {};
+      const opsiLowerSet = new Set();
+      let opsiErr = null;
+
+      for (const key of opsiKeys) {
+        const val = row?.[key] !== undefined && row?.[key] !== null
+          ? String(row[key]).trim()
+          : '';
+        if (!val) {
+          opsiErr = `${key} wajib diisi.`;
+          break;
+        }
+        if (val.length > 255) {
+          opsiErr = `${key} maksimal 255 karakter.`;
+          break;
+        }
+        const lower = val.toLowerCase();
+        if (opsiLowerSet.has(lower)) {
+          opsiErr = 'Setiap pilihan jawaban (opsi A-D) harus berbeda.';
+          break;
+        }
+        opsiLowerSet.add(lower);
+        opsiClean[key] = val;
+      }
+
+      if (opsiErr) {
+        pushError(opsiErr);
+        continue;
+      }
+
+      const kunci = row?.kunci_jawaban !== undefined && row?.kunci_jawaban !== null
+        ? String(row.kunci_jawaban).trim().toUpperCase()
+        : '';
+      if (!VALID_KUNCI.includes(kunci)) {
+        pushError('kunci_jawaban wajib salah satu dari A, B, C, atau D.');
+        continue;
+      }
+
+      if (nomorSoal !== null) {
+        usedNomor.add(nomorSoal);
+      }
+
+      validSoal.push({
+        nomor_soal: nomorSoal,
+        pertanyaan: rawPertanyaan,
+        ...opsiClean,
+        kunci_jawaban: kunci,
+      });
+    }
+
+    // Tahap 2: isi nomor_soal yang dikosongkan tanpa bentrok dengan nomor valid lain
+    let nextAutoNomor = 1;
+    for (const soal of validSoal) {
+      if (soal.nomor_soal === null) {
+        while (usedNomor.has(nextAutoNomor)) {
+          nextAutoNomor += 1;
+        }
+        if (nextAutoNomor > PG_SMALLINT_MAX) {
+          return res.status(400).json({
+            status: 'error',
+            message: `Penomoran otomatis melebihi batas ${PG_SMALLINT_MAX}.`,
+          });
+        }
+        soal.nomor_soal = nextAutoNomor;
+        usedNomor.add(nextAutoNomor);
+      }
+    }
+
+    validSoal.sort((a, b) => a.nomor_soal - b.nomor_soal);
+
+    const totalBaris = records.length;
+    const berhasil = validSoal.length;
+    const gagal = errors.length;
+
+    // Jangan buat challenge kosong jika semua baris gagal
+    if (berhasil === 0) {
+      return res.status(200).json({
+        status: 'error',
+        message: `Tidak ada soal valid yang dapat diimpor (${gagal} baris gagal). Challenge tidak dibuat.`,
+        data: {
+          challenge: null,
+          total_baris: totalBaris,
+          berhasil: 0,
+          gagal,
+          errors,
+        },
+      });
+    }
+
+    const newChallengeId = await sequelize.transaction(async (t) => {
+      const challengeBaru = await Challenge.create(
+        {
+          id_modul: idModul,
+          nidn: dosenNidn,
+          judul_challenge: judulRes.value,
+        },
+        { transaction: t }
+      );
+
+      await SoalChallenge.bulkCreate(
+        validSoal.map((s) => ({
+          id_challenge: challengeBaru.id_challenge,
+          nomor_soal: s.nomor_soal,
+          pertanyaan: s.pertanyaan,
+          opsi_a: s.opsi_a,
+          opsi_b: s.opsi_b,
+          opsi_c: s.opsi_c,
+          opsi_d: s.opsi_d,
+          kunci_jawaban: s.kunci_jawaban,
+        })),
+        { transaction: t, validate: true }
+      );
+
+      return challengeBaru.id_challenge;
+    });
+
+    const [createdMeta, createdSoal] = await Promise.all([
+      Challenge.findByPk(newChallengeId, buildChallengeMetaOptions()),
+      SoalChallenge.findAll({
+        where: { id_challenge: newChallengeId },
+        order: [['nomor_soal', 'ASC']],
+        raw: true,
+      }),
+    ]);
+
+    const status = gagal > 0 ? 'partial' : 'success';
+    const message = gagal > 0
+      ? `Challenge berhasil dibuat dengan ${berhasil} soal. ${gagal} baris dilewati karena tidak valid.`
+      : `Challenge beserta ${berhasil} soal berhasil diimpor dari CSV.`;
+
+    return res.status(200).json({
+      status,
+      message,
+      data: {
+        challenge: {
+          ...formatChallengeMeta(createdMeta),
+          soal: createdSoal,
+        },
+        total_baris: totalBaris,
+        berhasil,
+        gagal,
+        errors,
+      },
+    });
+  } catch (err) {
+    console.error('importChallengeCsv error:', err);
+    const mapped = mapPgError(err, 'Gagal mengimpor challenge dari CSV.');
+    return res.status(mapped.status).json({
+      status: 'error',
+      message: mapped.message,
+    });
+  }
+};
+
 module.exports = {
   getAllChallenges,
   getChallengeById,
@@ -796,4 +1154,5 @@ module.exports = {
   updateChallenge,
   deleteChallenge,
   submitChallenge,
+  importChallengeCsv
 };
