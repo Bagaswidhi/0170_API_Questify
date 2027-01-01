@@ -304,7 +304,7 @@ const getClassProgressAnalytics = async (req, res) => {
     });
   } catch (err) {
     console.error('getClassProgressAnalytics error:', err);
-    const mapped = mapPgError(err, 'Gagal memuat analitik progres kelas.');
+    const mapped = mapPgError(err, 'Gagal memuat dashboard progres mahasiswa.');
     return res.status(mapped.status).json({
       status: 'error',
       message: mapped.message,

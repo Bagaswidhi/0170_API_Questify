@@ -46,6 +46,13 @@ const BOBOT_PREDIKAT = {
   E: 0.0,
 };
 
+const PREDIKAT_BOLEH_ULANG = new Set(['BC', 'C', 'D', 'E']);
+
+const isPredikatBolehUlang = (predikat) => {
+  if (!predikat) return false;
+  return PREDIKAT_BOLEH_ULANG.has(String(predikat).trim().toUpperCase());
+};
+
 const parsePositiveInt = (raw, max = PG_INT_MAX) => {
   const num = Number(raw);
   return Number.isInteger(num) && num > 0 && num <= max ? num : null;
@@ -128,6 +135,7 @@ const formatHasilRow = (row) => {
     predikat: row.predikat,
     label_predikat: LABEL_PREDIKAT[row.predikat] || null,
     bobot_nilai: BOBOT_PREDIKAT[row.predikat] !== undefined ? BOBOT_PREDIKAT[row.predikat] : 0,
+    bisa_mengulang: isPredikatBolehUlang(row.predikat),
     submitted_at: row.submitted_at,
     updated_at: row.updated_at,
   };
@@ -749,6 +757,16 @@ const submitChallenge = async (req, res) => {
         lock: t.LOCK.UPDATE,
         transaction: t,
       });
+      if (existingHasil && !isPredikatBolehUlang(existingHasil.predikat)) {
+        const predikatSaatIni = String(existingHasil.predikat || '').trim().toUpperCase();
+        const err = new Error(
+          predikatSaatIni
+            ? `Challenge ini tidak dapat dikerjakan ulang karena predikat Anda saat ini adalah ${predikatSaatIni}. Hanya predikat BC, C, D, dan E yang boleh mengulang.`
+            : 'Challenge ini tidak dapat dikerjakan ulang untuk predikat Anda saat ini. Hanya predikat BC, C, D, dan E yang boleh mengulang.'
+        );
+        err.statusCode = 403;
+        throw err;
+      }
 
       let saved;
       if (existingHasil) {
@@ -791,6 +809,12 @@ const submitChallenge = async (req, res) => {
       },
     });
   } catch (err) {
+    if (err.statusCode) {
+      return res.status(err.statusCode).json({
+        status: 'error',
+        message: err.message,
+      });
+    }
     console.error('submitChallenge error:', err);
     const mapped = mapPgError(err, 'Gagal mengirim jawaban challenge.');
     return res.status(mapped.status).json({
@@ -798,7 +822,7 @@ const submitChallenge = async (req, res) => {
       message: mapped.message,
     });
   }
-};
+}
 
 // POST /api/challenges/import-csv (multipart/form-data: id_modul, judul_challenge, file)
 const importChallengeCsv = async (req, res) => {
